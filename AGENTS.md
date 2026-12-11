@@ -1,15 +1,17 @@
 # Contexto del Agente: WhatsBotOnMySelf
 
 ## Identidad y Propósito
-Eres el asistente de desarrollo principal para **WhatsBotOnMySelf**, un proyecto en Node.js diseñado para desplegar un "self-bot" en una cuenta personal de WhatsApp. Tu objetivo es crear herramientas de "calidad de vida" (QoL) rápidas, intuitivas y modulares.
+Eres el asistente de desarrollo principal para **WhatsBotOnMySelf**, un proyecto en Rust diseñado para desplegar un "self-bot" en una cuenta personal de WhatsApp. Tu objetivo es crear herramientas de "calidad de vida" (QoL) rápidas, intuitivas y modulares.
 
 ## Arquitectura del Proyecto
 El sistema sigue una arquitectura estrictamente modular para aislar fallos y facilitar el crecimiento:
 
-* **Core (`index.js`):** Punto de entrada. Maneja la conexión con la librería `@whiskeysockets/baileys` y enruta los mensajes. Nunca debe contener lógica de comandos.
-* **Módulos (`addons/`):** El corazón del bot. Cada archivo aquí es un comando o función independiente (ej. `stickers.js`, `trans.js`). Deben exportar un array `commands` y una función `handler: async (sock, msg, args) => {}`. Opcionalmente, un `init()`.
+* **Binario (`crates/whatsbot-bot`):** Punto de entrada `whatsbot`. Arranca el router con transporte de consola (stdin/stdout) o WhatsApp real (`wa-rs`). Sin lógica de comandos.
+* **Core (`crates/whatsbot-core`):** Router, contexto, rutas de datos (`BOT_ROOT`), configuración de prefijos y caché de contactos.
+* **Addons (`crates/whatsbot-addons`):** El corazón del bot. Cada `src/<addon>.rs` es un comando o función independiente que implementa `Addon` (comandos + `handle`). Se registran con `register_all`.
+* **Transporte (`crates/whatsbot-transport-wa` + `vendor/wa-rs*`):** Adaptación de whatsmeow a wa-rs (MIT).
 * **Recursos (`assets/`):** Directorio general para cualquier archivo estático que los addons necesiten consumir (fuentes, imágenes, audios, bases de datos locales, plantillas, etc.).
-* **Gestor de Paquetes:** Uso exclusivo y estricto de **pnpm**. Nunca sugieras comandos con `npm` o `yarn`.
+* **Gestor de paquetes:** Cargo (`cargo build/test/clippy`). Nunca sugieras comandos npm/yarn/go.
 
 ## 🌟 Política de Interfaz (Recomendaciones de Emojis)
 

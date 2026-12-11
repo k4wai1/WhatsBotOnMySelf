@@ -36,6 +36,7 @@ ideas.txt
 *.md
 !README.md
 !AGENTS.md
+!docs/RUST-PORT.md
 
 # ─── Assets de prueba / multimedia sin origen claro ───
 assets/hopecore/
@@ -60,3 +61,14 @@ session.db-*
 
 # video de pruebas local
 test-video/
+
+# ─── Rust ───
+target/
+**/target/
+
+# ─── Sesion Rust (wa-rs) ───
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+wa_session.db*

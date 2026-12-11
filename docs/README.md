@@ -2,7 +2,7 @@
 
 ¡Hola! 👋 Esta carpeta es tu manual de uso. Está pensada para **instalar y usar el bot sin dolor de cabeza**.
 
-> 💡 **TL;DR:** clona → compila con Go → ejecuta → escanea el QR → escribe `!help` en WhatsApp.
+> 💡 **TL;DR:** clona → compila con Rust → ejecuta → escanea el QR → escribe `!help` en WhatsApp.
 
 ---
 
@@ -33,7 +33,7 @@ docs/
 ## 🧩 Conceptos que conviene conocer
 
 - **Self-bot**: el bot usa **tu cuenta personal**. Es bajo tu propio riesgo. ⚠️
-- **Binario**: `whatsbot` se compila en la raíz con Go. No hay `index.js` ni `node_modules`.
+- **Binario**: `whatsbot` se compila con Cargo (`cargo build --release --bin whatsbot`). No hay `index.js` ni `node_modules`.
 - **Prefijo**: el carácter que va antes del comando. Por defecto `,`, `!` y `/`. Ejemplo: `!st`.
 - **`session.db`**: la sesión de WhatsApp. **Un directorio = una cuenta = una sesión.**
 - **Reacciones**: los estados (`⏳`, `✅`, `❌`) van como emoji sobre tu mensaje, no como texto.

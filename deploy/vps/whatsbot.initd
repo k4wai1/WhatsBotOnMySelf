@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+
+name="whatsbot"
+description="Truks-bot (WhatsApp self-bot en Rust)"
+
+command="/opt/whatsbot/whatsbot"
+command_user="whatsbot:whatsbot"
+directory="/opt/whatsbot"
+supervisor="supervise-daemon"
+respawn_delay=10
+respawn_period=60
+respawn_max=0
+pidfile="/run/whatsbot.pid"
+output_log="/var/log/whatsbot.log"
+error_log="/var/log/whatsbot.log"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	[ -f /etc/conf.d/whatsbot ] && . /etc/conf.d/whatsbot
+	export BOT_ROOT WA_WEB WA_DB_PATH OWNER_NUMBERS WA_LOG_MESSAGES
+}
