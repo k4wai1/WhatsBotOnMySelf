@@ -1,11 +1,9 @@
 package addons
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -22,14 +20,14 @@ type ftCapture struct {
 	reactions []string
 }
 
-func (c *ftCapture) ctx(withSticker bool) *core.Context {
+func (c *ftCapture) ctxWith(sticker *waE2E.StickerMessage) *core.Context {
 	msg := &waE2E.Message{Conversation: proto.String("ft")}
-	if withSticker {
+	if sticker != nil {
 		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 			Text: proto.String("ft"),
-			ContextInfo: &waE2E.ContextInfo{
-				QuotedMessage: &waE2E.Message{StickerMessage: &waE2E.StickerMessage{Mimetype: proto.String("image/webp")}},
-			},
+			ContextInfo: &waE2E.ContextInfo{QuotedMessage: &waE2E.Message{
+				StickerMessage: sticker,
+			}},
 		}}
 	}
 	return &core.Context{
@@ -49,6 +47,35 @@ func (c *ftCapture) ctx(withSticker bool) *core.Context {
 	}
 }
 
+func (c *ftCapture) ctx(withSticker bool) *core.Context {
+	if !withSticker {
+		return c.ctxWith(nil)
+	}
+	return c.ctxWith(&waE2E.StickerMessage{Mimetype: proto.String("image/webp")})
+}
+
+func ftWebP(animated, alpha bool) []byte {
+	b := make([]byte, 32)
+	copy(b[0:4], "RIFF")
+	copy(b[8:12], "WEBP")
+	copy(b[12:16], "VP8X")
+	if alpha {
+		b[20] = 0x10
+	}
+	if animated {
+		copy(b[24:28], "ANMF")
+	}
+	return b
+}
+
+func ftSetup(t *testing.T) (string, func()) {
+	dir := t.TempDir()
+	prevDir, prevDL, prevRun, prevNow, prevAudio := ftCacheDir, ftDownload, ftRun, ftNow, ftAudioDL
+	ftCacheDir = func() string { return dir }
+	ftNow = func() time.Time { return time.UnixMilli(1700000000000) }
+	return dir, func() { ftCacheDir, ftDownload, ftRun, ftNow, ftAudioDL = prevDir, prevDL, prevRun, prevNow, prevAudio }
+}
+
 func TestFtCommands(t *testing.T) {
 	got := Ft{}.Commands()
 	if len(got) != 1 || got[0] != "ft" {
@@ -66,19 +93,10 @@ func TestFtSinSticker(t *testing.T) {
 	}
 }
 
-func TestFtConvierteYEnvia(t *testing.T) {
-	dir := t.TempDir()
-	prevDir, prevDownload, prevConvert, prevNow := ftCacheDir, ftDownload, ftConvert, ftNow
-	ftCacheDir = func() string { return dir }
-	ftDownload = func(*core.Context) ([]byte, error) { return []byte("RIFFxxxxWEBP"), nil }
-	ftNow = func() time.Time { return time.UnixMilli(1700000000000) }
-	ftConvert = func(_ context.Context, args ...string) error {
-		out := args[len(args)-1]
-		return os.WriteFile(out, []byte("\x89PNG final"), 0o600)
-	}
-	t.Cleanup(func() {
-		ftCacheDir, ftDownload, ftConvert, ftNow = prevDir, prevDownload, prevConvert, prevNow
-	})
+func TestFtDocumentoCristalino(t *testing.T) {
+	dir, cleanup := ftSetup(t)
+	defer cleanup()
+	ftDownload = func(*core.Context) ([]byte, error) { return ftWebP(false, false), nil }
 
 	c := &ftCapture{}
 	if err := (Ft{}).Handle(c.ctx(true)); err != nil {
@@ -87,33 +105,88 @@ func TestFtConvierteYEnvia(t *testing.T) {
 	if len(c.msgs) != 1 || c.msgs[0].GetDocumentMessage() == nil {
 		t.Fatalf("esperaba documento: %#v", c.msgs)
 	}
-	doc := c.msgs[0].GetDocumentMessage()
-	if doc.GetFileName() != "file_1700000000000.png" {
-		t.Fatalf("nombre inesperado: %q", doc.GetFileName())
+	if got := c.msgs[0].GetDocumentMessage().GetFileName(); got != "sticker_1700000000000.webp" {
+		t.Fatalf("nombre inesperado: %q", got)
 	}
-	if len(c.reactions) != 2 || c.reactions[1] != "✅" {
+	if n := len(c.reactions); n != 2 || c.reactions[1] != "✅" {
 		t.Fatalf("reacciones=%#v", c.reactions)
 	}
+	assertFtLimpio(t, dir)
+}
 
-	// Sin fugas: los temporales del cache se limpian al terminar.
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
+func TestFtTransparenciaEnviaImagen(t *testing.T) {
+	_, cleanup := ftSetup(t)
+	defer cleanup()
+	ftDownload = func(*core.Context) ([]byte, error) { return ftWebP(false, true), nil }
+	ftRun = func(_ context.Context, args ...string) error {
+		out := args[len(args)-1]
+		return os.WriteFile(out, []byte("png"), 0o600)
 	}
-	for _, e := range entries {
-		if e.Name() != "" {
-			t.Fatalf("quedó un temporal: %s", e.Name())
+
+	c := &ftCapture{}
+	if err := (Ft{}).Handle(c.ctx(true)); err != nil {
+		t.Fatalf("Handle error: %v", err)
+	}
+	if len(c.msgs) != 2 || c.msgs[0].GetDocumentMessage() == nil || c.msgs[1].GetImageMessage() == nil {
+		t.Fatalf("esperaba documento + imagen: %#v", c.msgs)
+	}
+}
+
+func TestFtAnimadoTransparenteEnviaGIF(t *testing.T) {
+	_, cleanup := ftSetup(t)
+	defer cleanup()
+	ftDownload = func(*core.Context) ([]byte, error) { return ftWebP(true, true), nil }
+	ftRun = func(_ context.Context, args ...string) error {
+		out := args[len(args)-1]
+		return os.WriteFile(out, []byte("gif"), 0o600)
+	}
+
+	c := &ftCapture{}
+	if err := (Ft{}).Handle(c.ctx(true)); err != nil {
+		t.Fatalf("Handle error: %v", err)
+	}
+	if len(c.msgs) != 2 || c.msgs[0].GetDocumentMessage() == nil || c.msgs[1].GetVideoMessage() == nil {
+		t.Fatalf("esperaba documento + gif: %#v", c.msgs)
+	}
+	if !c.msgs[1].GetVideoMessage().GetGifPlayback() {
+		t.Fatal("el GIF debía enviarse con gifPlayback")
+	}
+}
+
+func TestFtStickerConAudioDevuelveVideo(t *testing.T) {
+	_, cleanup := ftSetup(t)
+	defer cleanup()
+	ftDownload = func(*core.Context) ([]byte, error) { return ftWebP(true, true), nil }
+	ftAudioDL = func(_ *core.Context, a *waE2E.AudioMessage) ([]byte, error) {
+		if a == nil {
+			t.Fatal("esperaba audio anidado")
 		}
+		return []byte("OggS"), nil
+	}
+	ftRun = func(_ context.Context, args ...string) error {
+		out := args[len(args)-1]
+		return os.WriteFile(out, []byte("mp4"), 0o600)
+	}
+	sticker := &waE2E.StickerMessage{
+		Mimetype: proto.String("image/webp"),
+		Audio: &waE2E.StickerMessage_AudioMessage{AudioMessage: &waE2E.AudioMessage{
+			Mimetype: proto.String("audio/ogg; codecs=opus"),
+		}},
+	}
+	c := &ftCapture{}
+	if err := (Ft{}).Handle(c.ctxWith(sticker)); err != nil {
+		t.Fatalf("Handle error: %v", err)
+	}
+	if len(c.msgs) != 1 || c.msgs[0].GetVideoMessage() == nil {
+		t.Fatalf("esperaba vídeo: %#v", c.msgs)
 	}
 }
 
 func TestFtFallaConvert(t *testing.T) {
-	dir := t.TempDir()
-	prevDir, prevDownload, prevConvert := ftCacheDir, ftDownload, ftConvert
-	ftCacheDir = func() string { return dir }
-	ftDownload = func(*core.Context) ([]byte, error) { return []byte("RIFFxxxxWEBP"), nil }
-	ftConvert = func(context.Context, ...string) error { return errors.New("convert roto") }
-	t.Cleanup(func() { ftCacheDir, ftDownload, ftConvert = prevDir, prevDownload, prevConvert })
+	dir, cleanup := ftSetup(t)
+	defer cleanup()
+	ftDownload = func(*core.Context) ([]byte, error) { return ftWebP(false, true), nil }
+	ftRun = func(context.Context, ...string) error { return errors.New("ffmpeg roto") }
 
 	c := &ftCapture{}
 	if err := (Ft{}).Handle(c.ctx(true)); err != nil {
@@ -122,9 +195,16 @@ func TestFtFallaConvert(t *testing.T) {
 	if len(c.reactions) == 0 || c.reactions[len(c.reactions)-1] != "❌" {
 		t.Fatalf("reacciones=%#v", c.reactions)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "input_0.webp")); !os.IsNotExist(err) {
-		t.Fatal("el input debía limpiarse")
-	}
+	assertFtLimpio(t, dir)
 }
 
-var _ = bytes.Contains
+func assertFtLimpio(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		t.Fatalf("quedó un temporal: %s", e.Name())
+	}
+}
