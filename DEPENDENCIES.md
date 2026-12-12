@@ -76,6 +76,10 @@ STICKER_PACK_PUBLISHER=Mi Canal
 | `OCR_SPACE_KEY` | `ocr` | OCR de imágenes |
 | `TENOR_API_KEY` | `gif`, `emoji_to_gif` | GIFs y reacciones |
 | `YOU_API_KEY` | `chat` | Búsqueda web |
+
+> Proveedor principal actual: `LLM_BASE_URL=https://op-unlimited-server.duckdns.org:7022/v1`
+> (HTTPS, puerto 7022). `DEEPSEEK_API_KEY` sigue siendo el respaldo.
+> `LLM_MODEL=deepseek-v4.1-flash-free`.
 | `OBSCURA_MCP_TOKEN`, `OBSCURA_MCP_URL` | `chat` | MCP de Obscura |
 | `PARALLEL_API_KEY`, `PARALLEL_MCP_URL` | `chat` | MCP de Parallel |
 | `WEATHER_MCP_URL` | `chat` | MCP de clima |
