@@ -279,3 +279,52 @@ func TestFtBordeRecortaYEnviaVideo(t *testing.T) {
 		t.Fatalf("esperaba vídeo: %#v", c.msgs)
 	}
 }
+
+func (c *ftCapture) ctxWithQuoted(q *waE2E.Message) *core.Context {
+	msg := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        proto.String("ft"),
+		ContextInfo: &waE2E.ContextInfo{QuotedMessage: q},
+	}}
+	return &core.Context{
+		Command: "ft",
+		Message: &events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: types.NewJID("1", types.DefaultUserServer)}},
+			Message: msg,
+		},
+		SendHook:  func(m *waE2E.Message) error { c.msgs = append(c.msgs, m); return nil },
+		ReactHook: func(e string) error { c.reactions = append(c.reactions, e); return nil },
+	}
+}
+
+func TestFtAudioStickerEnvuelto(t *testing.T) {
+	_, cleanup := ftSetup(t)
+	defer cleanup()
+	ftDownload = func(*core.Context) ([]byte, error) { return ftWebP(true, true), nil }
+	ftDecodeFrames = ftFakeDecode("none")
+	ftAudioDL = func(_ *core.Context, a *waE2E.AudioMessage) ([]byte, error) {
+		if a == nil {
+			t.Fatal("audio no detectado dentro del wrapper")
+		}
+		return []byte("OggS"), nil
+	}
+	ftRun = func(_ context.Context, args ...string) error {
+		out := args[len(args)-1]
+		return os.WriteFile(out, []byte("mp4"), 0o600)
+	}
+	sticker := &waE2E.StickerMessage{
+		Mimetype: proto.String("image/webp"),
+		Audio: &waE2E.StickerMessage_AudioMessage{AudioMessage: &waE2E.AudioMessage{
+			Mimetype: proto.String("audio/ogg; codecs=opus"),
+		}},
+	}
+	quoted := &waE2E.Message{AudioStickerMessage: &waE2E.FutureProofMessage{
+		Message: &waE2E.Message{StickerMessage: sticker},
+	}}
+	c := &ftCapture{}
+	if err := (Ft{}).Handle(c.ctxWithQuoted(quoted)); err != nil {
+		t.Fatalf("Handle error: %v", err)
+	}
+	if len(c.msgs) != 1 || c.msgs[0].GetVideoMessage() == nil {
+		t.Fatalf("esperaba vídeo: %#v", c.msgs)
+	}
+}

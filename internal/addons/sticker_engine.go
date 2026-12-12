@@ -795,6 +795,10 @@ func stickerEncodeAnimatedOnce(inputPath, outputPath, filter, maskPath string, m
 	if start > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(start, 'f', -1, 64))
 	}
+	ext := strings.ToLower(filepath.Ext(inputPath))
+	if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || (ext == ".webp" && !stickerIsAnimatedWebP(inputPath)) {
+		args = append(args, "-loop", "1", "-framerate", strconv.Itoa(fps))
+	}
 	args = append(args, "-i", inputPath)
 	vs := fmt.Sprintf("fps=%d,%s", fps, filter)
 	if maskPath != "" {

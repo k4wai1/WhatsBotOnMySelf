@@ -265,7 +265,7 @@ func (f Ft) Handle(ctx *core.Context) error {
 	pattern := filepath.Join(framesDir, "f_%04d.png")
 	outPath := filepath.Join(cacheDir, fmt.Sprintf("ft_out_%d.gif", id))
 	files = append(files, outPath)
-	graph := "[0:v]split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=dither=bayer"
+	graph := "[0:v]format=rgb24,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer"
 	if err := ftConvert(context.Background(), "-y", "-framerate", "12", "-i", pattern,
 		"-filter_complex", graph, "-loop", "0", outPath); err != nil {
 		return ftFail(ctx, err)

@@ -271,3 +271,8 @@ done
 ```
 
 El init apunta `command=` a ese wrapper; el pidfile corresponde al wrapper.
+
+## 9. Muestras de prueba
+
+`test-stickers/` contiene WebP estáticos/animados con y sin alfa, GIF y audio
+generados localmente para reproducir casos sin depender de WhatsApp.
