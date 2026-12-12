@@ -275,14 +275,6 @@ func topFormatoMiles(n int) string {
 	return out
 }
 
-func topLimite(ctx *core.Context) int {
-	info, err := wagoGroupInfo(ctx)
-	if err != nil || info == nil || len(info.Participants) == 0 {
-		return 10
-	}
-	return int(math.Ceil(float64(len(info.Participants)) / 2))
-}
-
 func (Top) Handle(ctx *core.Context) error {
 	if ctx == nil || !wagoIsGroup(ctx) {
 		return nil
@@ -326,7 +318,6 @@ func (Top) Handle(ctx *core.Context) error {
 	}
 
 	uptime := topUptimeTexto(stats, targetMonth, topNow())
-	limite := topLimite(ctx)
 
 	titulos := map[string]string{
 		"msg":      "💬 Top Mensajes",
@@ -361,12 +352,30 @@ func (Top) Handle(ctx *core.Context) error {
 		}
 		return entradas[i].valor > entradas[j].valor
 	})
-	if len(entradas) > limite {
-		entradas = entradas[:limite]
+	top1Messages := 0
+	if len(entradas) > 0 {
+		top1Messages = entradas[0].user.Msg
 	}
+	if top1Messages <= 0 && len(entradas) > 0 {
+		top1Messages = entradas[0].valor
+	}
+	if top1Messages < 1 {
+		top1Messages = 1
+	}
+	minMensajes := int(math.Ceil(float64(top1Messages) * 0.01))
+	if minMensajes < 1 {
+		minMensajes = 1
+	}
+	filtradas := make([]entrada, 0, len(entradas))
+	for _, e := range entradas {
+		if e.valor > 0 && e.user.Msg >= minMensajes {
+			filtradas = append(filtradas, e)
+		}
+	}
+	entradas = filtradas
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "📊 *%s*\n👥 Mostrando top %d (50%% del grupo)\n📅 Fecha: %s%s\n\n", titulo, limite, mes, uptime)
+	fmt.Fprintf(&b, "📊 *%s*\n👥 Mostrando top %d (mín. %d msgs / ≥1%% del top 1)\n📅 Fecha: %s%s\n\n", titulo, len(entradas), minMensajes, mes, uptime)
 	pos := 1
 	for _, e := range entradas {
 		if e.valor <= 0 {

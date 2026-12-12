@@ -99,6 +99,7 @@ func TestTopRanking(t *testing.T) {
 	stats := &topStats{UptimeMinutos: 60, Users: map[string]*topUsuario{
 		"a@s.whatsapp.net": {Name: "Ana", Msg: 1234},
 		"b@s.whatsapp.net": {Name: "Luis", Msg: 50},
+		"c@s.whatsapp.net": {Name: "Invisible", Msg: 12},
 	}}
 	if err := core.WriteJSON(topStatsPath(chat, "2026-01"), stats); err != nil {
 		t.Fatalf("WriteJSON: %v", err)
@@ -118,10 +119,13 @@ func TestTopRanking(t *testing.T) {
 	if len(c.texts) != 1 {
 		t.Fatalf("textos=%#v", c.texts)
 	}
-	for _, want := range []string{"Top Mensajes", "2026-01", "🥇 Ana: 1.234", "🥈 Luis: 50", "Uptime Bot"} {
+	for _, want := range []string{"Top Mensajes", "2026-01", "🥇 Ana: 1.234", "🥈 Luis: 50", "Uptime Bot", "Mostrando top 2 (mín. 13 msgs / ≥1% del top 1)"} {
 		if !strings.Contains(c.texts[0], want) {
 			t.Fatalf("texto sin %q:\n%s", want, c.texts[0])
 		}
+	}
+	if strings.Contains(c.texts[0], "Invisible") || strings.Contains(c.texts[0], "50% del grupo") {
+		t.Fatalf("filtrado incorrecto:\n%s", c.texts[0])
 	}
 }
 
