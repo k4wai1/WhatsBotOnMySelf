@@ -506,6 +506,12 @@ func stickersProcessAnimated(buffer []byte, mode string, isCrop, isReverse bool,
 	}
 
 	sourceDuration, sourceFps := stickersProbe(inputPath)
+	if strings.EqualFold(ext, "webp") {
+		if frames, seconds := stickerWebPMeta(inputPath); frames > 0 && seconds > 0 {
+			sourceDuration = seconds
+			sourceFps = int(math.Round(float64(frames) / seconds))
+		}
+	}
 	if sourceDuration <= 0 {
 		sourceDuration = 5
 	}

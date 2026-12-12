@@ -26,6 +26,7 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o whatsbot ./cmd/bot
 |---|---|---|---|
 | `ffmpeg` | `st`, `sa`, `au`, `occ`, `cordial`, `x`, `resume`, `voz` | `apk add ffmpeg` | `apt install ffmpeg` |
 | `ffprobe` | `st`, `sa`, `debug-st`, `cordial`, `x`, `resume` | incluido en `ffmpeg` | incluido en `ffmpeg` |
+| `webpmux`, `dwebp` | decodificación de WebP animado en `st`/`ft` | `apk add libwebp-tools` | `apt install webp` |
 | `yt-dlp` | `dl`/`yt` | `apk add yt-dlp` o `pip install -U yt-dlp` | `pip install -U yt-dlp` |
 | `python3` + `pip` | auto-actualización de `yt-dlp` | `apk add python3 py3-pip` | `apt install python3 python3-pip` |
 
@@ -223,9 +224,9 @@ No hay dependencias Node para compilar; `pnpm` solo aplica al bot Node históric
 ## 9. Estado real de la VPS Alpine `buling` (2026-12-04)
 
 Instalados y OK: `ffmpeg`, `ffprobe`, `yt-dlp`, `deno`, `python3`, `pip3`,
-`fastfetch`, `convert`, `pdftotext` y `edge-tts` (este último en un venv en
-`/mnt/hdd/venvs/edge-tts`, enlazado en `/usr/local/bin/edge-tts`).
-Paquetes apk: `ffmpeg`, `yt-dlp`, `python3`, `py3-pip`, `imagemagick`, `poppler-utils`.
+`fastfetch`, `convert`, `pdftotext`, `webpmux` y `dwebp`. `edge-tts` vive en
+un venv en `/mnt/hdd/venvs/edge-tts`, enlazado en `/usr/local/bin/edge-tts`.
+Paquetes apk: `ffmpeg`, `yt-dlp`, `python3`, `py3-pip`, `imagemagick`, `poppler-utils`, `libwebp-tools`.
 
 | Falta | Addon afectado | Prioridad |
 |---|---|---|

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,11 +19,12 @@ import (
 )
 
 var (
-	ftCacheDir = func() string { return core.DataPath("cache") }
-	ftDownload = func(ctx *core.Context) ([]byte, error) { return ctx.DownloadQuoted() }
-	ftNow      = time.Now
-	ftRun      = ftRunFFmpeg
-	ftAudioDL  = func(ctx *core.Context, audio *waE2E.AudioMessage) ([]byte, error) {
+	ftCacheDir     = func() string { return core.DataPath("cache") }
+	ftDownload     = func(ctx *core.Context) ([]byte, error) { return ctx.DownloadQuoted() }
+	ftNow          = time.Now
+	ftRun          = ftRunFFmpeg
+	ftDecodeFrames = stickerDecodeWebPFrames
+	ftAudioDL      = func(ctx *core.Context, audio *waE2E.AudioMessage) ([]byte, error) {
 		if ctx.Client == nil || audio == nil {
 			return nil, fmt.Errorf("sin cliente o audio")
 		}
@@ -76,6 +79,76 @@ func ftHasAlpha(buf []byte) bool {
 	return false
 }
 
+// ftAlphaInfo clasifica la transparencia del primer frame.
+// border: alfa solo en el borde (contenido cuadrado) -> recortar y hacer vídeo.
+// shape: alfa dentro del dibujo -> conservar en WebP/GIF.
+type ftAlphaInfo struct {
+	Kind string
+	Rect image.Rectangle
+}
+
+func ftInspectAlpha(inputPath, framesDir string) (ftAlphaInfo, error) {
+	if err := ftDecodeFrames(inputPath, framesDir); err != nil {
+		return ftAlphaInfo{}, err
+	}
+	matches, err := filepath.Glob(filepath.Join(framesDir, "f_*.png"))
+	if err != nil || len(matches) == 0 {
+		return ftAlphaInfo{}, fmt.Errorf("no se pudo decodificar el WebP")
+	}
+	f, err := os.Open(matches[0])
+	if err != nil {
+		return ftAlphaInfo{}, err
+	}
+	img, err := png.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		return ftAlphaInfo{}, err
+	}
+	b := img.Bounds()
+	minX, minY, maxX, maxY := b.Max.X, b.Max.Y, b.Min.X-1, b.Min.Y-1
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a>>8 <= 8 {
+				continue
+			}
+			if x < minX {
+				minX = x
+			}
+			if y < minY {
+				minY = y
+			}
+			if x > maxX {
+				maxX = x
+			}
+			if y > maxY {
+				maxY = y
+			}
+		}
+	}
+	if maxX < minX {
+		return ftAlphaInfo{Kind: "none"}, nil
+	}
+	rect := image.Rect(minX, minY, maxX+1, maxY+1)
+	if rect == b {
+		return ftAlphaInfo{Kind: "none", Rect: rect}, nil
+	}
+	transparentInside := 0
+	for y := rect.Min.Y; y < rect.Max.Y; y++ {
+		for x := rect.Min.X; x < rect.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a>>8 <= 8 {
+				transparentInside++
+			}
+		}
+	}
+	total := rect.Dx() * rect.Dy()
+	if total > 0 && transparentInside*100 < total {
+		return ftAlphaInfo{Kind: "border", Rect: rect}, nil
+	}
+	return ftAlphaInfo{Kind: "shape", Rect: rect}, nil
+}
+
 func (f Ft) Handle(ctx *core.Context) error {
 	if ctx == nil {
 		return nil
@@ -121,7 +194,6 @@ func (f Ft) Handle(ctx *core.Context) error {
 	}
 
 	animated := saWebPIsAnimated(buffer) || sticker.GetIsAnimated()
-	hasAlpha := ftHasAlpha(buffer)
 
 	// Sticker sonoro: se entrega como vídeo con el audio original.
 	if audio := sticker.GetAudioMessage(); audio != nil {
@@ -152,43 +224,62 @@ func (f Ft) Handle(ctx *core.Context) error {
 		return ctx.React("✅")
 	}
 
-	// El documento siempre conserva el WebP original (rápido y sin pérdida).
-	if err := ctx.SendDocument(buffer, fmt.Sprintf("sticker_%d.webp", id), ""); err != nil {
+	framesDir := filepath.Join(cacheDir, fmt.Sprintf("ft_frames_%d", id))
+	files = append(files, framesDir)
+	info, err := ftInspectAlpha(inPath, framesDir)
+	if err != nil {
 		return ftFail(ctx, err)
 	}
 
-	// Solo los stickers con transparencia se reenvían como imagen.
-	if !hasAlpha {
+	switch info.Kind {
+	case "border":
+		// La transparencia es solo relleno: recortar y entregar como vídeo.
+		videoPath := filepath.Join(cacheDir, fmt.Sprintf("ft_crop_%d.mp4", id))
+		files = append(files, videoPath)
+		pattern := filepath.Join(framesDir, "f_%04d.png")
+		vf := fmt.Sprintf("crop=%d:%d:%d:%d,format=yuv420p", info.Rect.Dx(), info.Rect.Dy(), info.Rect.Min.X, info.Rect.Min.Y)
+		if err := ftConvert(context.Background(), "-y", "-framerate", "12", "-i", pattern,
+			"-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-an",
+			"-movflags", "+faststart", videoPath); err != nil {
+			return ftFail(ctx, err)
+		}
+		data, err := os.ReadFile(videoPath)
+		if err != nil {
+			return ftFail(ctx, err)
+		}
+		if err := ctx.SendVideo(data, "", false); err != nil {
+			return ftFail(ctx, err)
+		}
+		return ctx.React("✅")
+	case "none":
+		if err := ctx.SendDocument(buffer, fmt.Sprintf("sticker_%d.webp", id), ""); err != nil {
+			return ftFail(ctx, err)
+		}
 		return ctx.React("✅")
 	}
 
-	outPath := filepath.Join(cacheDir, fmt.Sprintf("ft_out_%d.%s", id, "png"))
+	// Alfa real dentro del dibujo: WebP original + GIF con transparencia.
+	if err := ctx.SendDocument(buffer, fmt.Sprintf("sticker_%d.webp", id), ""); err != nil {
+		return ftFail(ctx, err)
+	}
+	pattern := filepath.Join(framesDir, "f_%04d.png")
+	outPath := filepath.Join(cacheDir, fmt.Sprintf("ft_out_%d.gif", id))
 	files = append(files, outPath)
+	graph := "[0:v]split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=dither=bayer"
+	if err := ftConvert(context.Background(), "-y", "-framerate", "12", "-i", pattern,
+		"-filter_complex", graph, "-loop", "0", outPath); err != nil {
+		return ftFail(ctx, err)
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		return ftFail(ctx, err)
+	}
 	if animated {
-		outPath = filepath.Join(cacheDir, fmt.Sprintf("ft_out_%d.gif", id))
-		files[len(files)-1] = outPath
-		graph := "[0:v]split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=dither=bayer"
-		if err := ftConvert(context.Background(), "-i", inPath, "-filter_complex", graph, "-loop", "0", outPath); err != nil {
-			return ftFail(ctx, err)
-		}
-		data, err := os.ReadFile(outPath)
-		if err != nil {
-			return ftFail(ctx, err)
-		}
 		if err := ctx.SendVideo(data, "", true); err != nil {
 			return ftFail(ctx, err)
 		}
-	} else {
-		if err := ftConvert(context.Background(), "-i", inPath, "-frames:v", "1", "-pix_fmt", "rgba", outPath); err != nil {
-			return ftFail(ctx, err)
-		}
-		data, err := os.ReadFile(outPath)
-		if err != nil {
-			return ftFail(ctx, err)
-		}
-		if err := ctx.SendImage(data, ""); err != nil {
-			return ftFail(ctx, err)
-		}
+	} else if err := ctx.SendImage(data, ""); err != nil {
+		return ftFail(ctx, err)
 	}
 	return ctx.React("✅")
 }

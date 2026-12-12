@@ -3,6 +3,7 @@ package addons
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -561,6 +563,117 @@ type stickerAnimatedOptions struct {
 	LowRatio      float64
 }
 
+// ─── WebP animado sin ffmpeg ───────────────────────────────────────────────
+
+var (
+	stickerWebpmux = func(args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), stickerFFmpegTimeout)
+		defer cancel()
+		return exec.CommandContext(ctx, "webpmux", args...).CombinedOutput()
+	}
+	stickerDwebp = func(args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), stickerFFmpegTimeout)
+		defer cancel()
+		return exec.CommandContext(ctx, "dwebp", args...).CombinedOutput()
+	}
+)
+
+func stickerIsAnimatedWebP(path string) bool {
+	if !strings.EqualFold(filepath.Ext(path), ".webp") {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	return err == nil && bytes.Contains(data, []byte("ANMF"))
+}
+
+// stickerWebPMeta cuenta frames y duración leyendo los chunks ANMF del WebP.
+func stickerWebPMeta(path string) (int, float64) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) < 12 {
+		return 0, 0
+	}
+	frames, delayMS, pos := 0, 0, 12
+	for pos+8 <= len(data) {
+		typ := string(data[pos : pos+4])
+		size := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		if pos+8+size > len(data) {
+			break
+		}
+		if typ == "ANMF" && size >= 27 {
+			off := pos + 8
+			delayMS += (int(data[off+24]) | int(data[off+25])<<8 | int(data[off+26])<<16) + 1
+			frames++
+		}
+		pos += 8 + size + (size & 1)
+	}
+	if frames == 0 {
+		return 0, 0
+	}
+	return frames, float64(delayMS) / 1000
+}
+
+// stickerDecodeWebPFrames extrae los frames a PNG con webpmux + dwebp.
+func stickerDecodeWebPFrames(inputPath, rawDir string) error {
+	if err := os.RemoveAll(rawDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(rawDir, 0o755); err != nil {
+		return err
+	}
+	if !stickerIsAnimatedWebP(inputPath) {
+		out := filepath.Join(rawDir, "f_0001.png")
+		if outBytes, err := stickerDwebp("-quiet", inputPath, "-o", out); err != nil {
+			return fmt.Errorf("dwebp: %w: %s", err, outBytes)
+		}
+		return nil
+	}
+	for i := 1; i < 10000; i++ {
+		frameWebP := filepath.Join(rawDir, fmt.Sprintf("f_%04d.webp", i))
+		if outBytes, err := stickerWebpmux("-get", "frame", strconv.Itoa(i), inputPath, "-o", frameWebP); err != nil {
+			if i == 1 {
+				return fmt.Errorf("webpmux: %w: %s", err, outBytes)
+			}
+			break
+		}
+		outPNG := filepath.Join(rawDir, fmt.Sprintf("f_%04d.png", i))
+		if outBytes, err := stickerDwebp("-quiet", frameWebP, "-o", outPNG); err != nil {
+			_ = os.Remove(frameWebP)
+			return fmt.Errorf("dwebp: %w: %s", err, outBytes)
+		}
+		_ = os.Remove(frameWebP)
+	}
+	return nil
+}
+
+// stickerWebPExtractFrames aplica el filtro y la máscara a los frames ya
+// decodificados, sin pedirle a ffmpeg que lea WebP animado.
+func stickerWebPExtractFrames(inputPath, framesDir, filter, maskPath string, maskBeforePad bool, fps int) (string, error) {
+	rawDir := filepath.Join(framesDir, "raw")
+	if err := stickerDecodeWebPFrames(inputPath, rawDir); err != nil {
+		return "", err
+	}
+	if err := os.RemoveAll(framesDir + "_out"); err != nil {
+		return "", err
+	}
+	outDir := filepath.Join(framesDir, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", err
+	}
+	pattern := filepath.Join(rawDir, "f_%04d.png")
+	vs := fmt.Sprintf("fps=%d,%s", fps, filter)
+	args := []string{"-y", "-framerate", strconv.Itoa(fps), "-i", pattern}
+	if maskPath != "" {
+		args = append(args, "-i", maskPath, "-filter_complex", stickerMaskGraph(vs, fps, maskBeforePad), "-map", "[out]")
+	} else {
+		args = append(args, "-vf", vs)
+	}
+	args = append(args, "-c:v", "png", filepath.Join(outDir, "frame_%04d.png"))
+	if err := stickerRunFFmpeg(args...); err != nil {
+		return "", err
+	}
+	return filepath.Join(outDir, "frame_%04d.png"), nil
+}
+
 func stickerEncodeAnimatedFile(opts stickerAnimatedOptions) ([]byte, error) {
 	if opts.Duration <= 0 {
 		opts.Duration = 10
@@ -602,9 +715,29 @@ func stickerEncodeAnimatedFile(opts stickerAnimatedOptions) ([]byte, error) {
 	}
 
 	fps := opts.FPS
+	webpPattern := ""
+	if stickerIsAnimatedWebP(opts.InputPath) {
+		pattern, err := stickerWebPExtractFrames(opts.InputPath, opts.FramesDir, opts.Filter, maskPath, opts.MaskBeforePad, fps)
+		if err != nil {
+			return nil, err
+		}
+		webpPattern = pattern
+		if opts.Reverse {
+			if err := stickersReverseFrames(filepath.Dir(pattern)); err != nil {
+				return nil, err
+			}
+			webpPattern = filepath.Join(filepath.Dir(pattern), "loop_%04d.png")
+		}
+	}
 	for attempt := 0; attempt < 12; attempt++ {
 		var encode func(q int) error
-		if opts.Reverse {
+		switch {
+		case webpPattern != "":
+			pattern := webpPattern
+			encode = func(q int) error {
+				return stickerEncodeFramesOnce(pattern, opts.OutputPath, fps, q)
+			}
+		case opts.Reverse:
 			framesPattern, err := stickerExtractFrames(opts.InputPath, opts.FramesDir, opts.Filter, maskPath, opts.MaskBeforePad, fps, opts.Start, opts.Duration)
 			if err != nil {
 				return nil, err
@@ -617,7 +750,7 @@ func stickerEncodeAnimatedFile(opts stickerAnimatedOptions) ([]byte, error) {
 				return stickerEncodeFramesOnce(pattern, opts.OutputPath, fps, q)
 			}
 			_ = framesPattern
-		} else {
+		default:
 			encode = func(q int) error {
 				return stickerEncodeAnimatedOnce(opts.InputPath, opts.OutputPath, opts.Filter, maskPath, opts.MaskBeforePad, fps, opts.Start, opts.Duration, q)
 			}
@@ -661,9 +794,6 @@ func stickerEncodeAnimatedOnce(inputPath, outputPath, filter, maskPath string, m
 	args := []string{"-y", "-err_detect", "ignore_err"}
 	if start > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(start, 'f', -1, 64))
-	}
-	if strings.EqualFold(filepath.Ext(inputPath), ".webp") {
-		args = append(args, "-vcodec", "libwebp_anim")
 	}
 	args = append(args, "-i", inputPath)
 	vs := fmt.Sprintf("fps=%d,%s", fps, filter)

@@ -261,3 +261,27 @@ func TestStickersEstaticoReservaExif(t *testing.T) {
 		t.Fatal("el EXIF no se inyectó")
 	}
 }
+
+func TestStickerDecodeWebPFramesReal(t *testing.T) {
+	for _, bin := range []string{"ffmpeg", "webpmux", "dwebp"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s no disponible", bin)
+		}
+	}
+	dir := t.TempDir()
+	input := filepath.Join(dir, "in.webp")
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=red@0.5:s=64x64:d=0.4:r=5",
+		"-c:v", "libwebp", "-loop", "0", input)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg: %v %s", err, out)
+	}
+	raw := filepath.Join(dir, "raw")
+	if err := stickerDecodeWebPFrames(input, raw); err != nil {
+		t.Fatalf("stickerDecodeWebPFrames: %v", err)
+	}
+	frames, err := filepath.Glob(filepath.Join(raw, "f_*.png"))
+	if err != nil || len(frames) < 2 {
+		t.Fatalf("frames=%v err=%v", frames, err)
+	}
+}
