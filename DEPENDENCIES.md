@@ -131,6 +131,7 @@ STICKER_PACK_PUBLISHER=Mi Canal
 |---|---|
 | `banlist.json`, `mutes.json` | `ban`, `mute` (se crean solos al guardar) |
 | `reminders.json`, `recordatorios.json` (viejo, se migra) | `rem` |
+| `tickets.json` | `tk` (reportes de problemas) |
 | `gatos_data.json` | `gato` (se crea solo) |
 | `chatHistory.json` | `chat`, `unread` |
 | `add.log` | `groups_shared` |
