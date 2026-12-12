@@ -54,8 +54,7 @@ Thumbs.db
 .opencode/
 
 # ─── Bot en Go ───
-whatsbot
-whatsbot-*
+/whatsbot
 session.db
 session.db-*
 
