@@ -21,8 +21,8 @@ import (
 
 const (
 	tkSessionTTL = 3 * time.Minute
-	tkMaxLines   = 60
-	tkMaxChars   = 6000
+	tkMaxLines   = 120
+	tkMaxChars   = 24000
 	tkMaxTickets = 100
 )
 
@@ -101,8 +101,10 @@ func tkSave() {
 }
 
 var tkSummarySystem = `Eres el asistente de un bot de WhatsApp. El usuario describe un problema técnico para que el desarrollador lo corrija.
-Devuelve SOLO un JSON válido con: {"title":"titulo corto","body":"descripcion clara y accionable"}.
-No inventes datos. No incluyas markdown. Máximo 60 palabras en body.`
+Devuelve SOLO un JSON válido con: {"title":"titulo corto","body":"descripcion completa y accionable"}.
+Conserva TODOS los detalles importantes: comandos usados, mensajes de error, archivos, pasos para reproducirlo y lo que esperaba el usuario.
+No recortes ni resumas en exceso: el desarrollador necesita el contexto completo. No inventes datos. No incluyas markdown.
+El campo "title" está limitado a 120 caracteres; el "body" puede ser tan largo como sea necesario.`
 
 func tkSummarizeLLM(lines []string) (string, string) {
 	if !llmAvailable() {
@@ -115,7 +117,8 @@ func tkSummarizeLLM(lines []string) (string, string) {
 			map[string]any{"role": "user", "content": strings.Join(lines, "\n")},
 		},
 		Temperature: &temp,
-		Timeout:     60 * time.Second,
+		MaxTokens:   8192,
+		Timeout:     90 * time.Second,
 	})
 	if err != nil {
 		slog.Warn("[tk] LLM no disponible, usando resumen simple", "error", err)
@@ -127,7 +130,7 @@ func tkSummarizeLLM(lines []string) (string, string) {
 	}
 	content = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(content, "```json", ""), "```", ""))
 	if err := json.Unmarshal([]byte(content), &parsed); err == nil && strings.TrimSpace(parsed.Title) != "" {
-		return tkCut(parsed.Title, 80), tkCut(parsed.Body, tkMaxChars)
+		return tkCut(parsed.Title, 120), tkCut(parsed.Body, tkMaxChars)
 	}
 	return tkFallbackSummary(lines)
 }
@@ -194,7 +197,7 @@ func tkStartSession(ctx *core.Context) error {
 
 func tkFinish(client interface {
 	RemoveEventHandler(uint32) bool
-}, key string, auto bool) {
+}, key string, auto bool) *tkTicket {
 	tkMu.Lock()
 	s, ok := tkSessions[key]
 	if ok {
@@ -202,7 +205,7 @@ func tkFinish(client interface {
 	}
 	tkMu.Unlock()
 	if !ok {
-		return
+		return nil
 	}
 	if s.Timer != nil {
 		s.Timer.Stop()
@@ -220,10 +223,15 @@ func tkFinish(client interface {
 		filtered = append(filtered, t)
 	}
 	if len(filtered) == 0 {
-		return
+		return nil
 	}
 	title, body := tkSummarize(filtered)
-	tkCreate(s.Chat, s.Sender, title, body)
+	item, err := tkCreate(s.Chat, s.Sender, title, body)
+	if err != nil {
+		slog.Error("❌ [tk] no se pudo guardar", "error", err)
+		return nil
+	}
+	return &item
 }
 
 func tkCreate(chat, sender types.JID, title, body string) (tkTicket, error) {
@@ -268,10 +276,14 @@ func (Tickets) Handle(ctx *core.Context) error {
 		if !active {
 			return ctx.SendText("❌ No tienes un ticket abierto.")
 		}
+		var item *tkTicket
 		if ctx.Client != nil {
-			tkFinish(ctx.Client, key, false)
+			item = tkFinish(ctx.Client, key, false)
 		}
-		return ctx.SendText("✅ Ticket registrado. El desarrollador lo revisará.")
+		if item == nil {
+			return ctx.SendText("✅ Ticket registrado. El desarrollador lo revisará.")
+		}
+		return ctx.SendText(fmt.Sprintf("✅ *Ticket #%d guardado:* %s\n\n%s", item.ID, item.Title, tkCut(item.Body, 800)))
 	case sub == "cancel":
 		key := tkKey(ctx.ChatJID(), ctx.SenderJID())
 		tkMu.Lock()

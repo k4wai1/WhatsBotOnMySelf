@@ -41,6 +41,7 @@ El `ffmpeg` debe tener soporte para `libwebp`, `libopus`, `libx264`
 | `fastfetch` | `fetch` | Genera la imagen de info del sistema | `apk add fastfetch` |
 | `convert` (ImageMagick) | `ft` | Convierte stickers a PNG/GIF | `apk add imagemagick` |
 | `pdftotext` (poppler) | `chat` | Extrae texto de PDFs citados | `apk add poppler-utils` |
+| `jkanime` | `an`/`anime` | Descarga episodios de jkanime | release `v0.4.0` musl x86_64 |
 | `edge-tts` | `voz` | TTS; instalar en venv y enlazar en PATH | `python3 -m venv /mnt/hdd/venvs/edge-tts` + `pip install edge-tts` |
 | `obscura` + Chrome/Chromium | `ss` | Capturas de pantalla (`SS_OBSCURA_BIN`, `SS_CHROME_BIN`) | **Pesado**: omitir en VPS pequeños |
 
@@ -111,6 +112,7 @@ STICKER_PACK_PUBLISHER=Mi Canal
 | Variable | Uso |
 |---|---|
 | `YTDLP_BIN` | Ruta explícita a `yt-dlp` |
+| `JKANIME_BIN` | Ruta explícita a `jkanime` (para `.an`) |
 | `EDGE_TTS_BIN` | Ruta explícita a `edge-tts` |
 | `SS_OBSCURA_BIN`, `SS_OBSCURA_TIMEOUT`, `SS_OBSCURA_STEALTH`, `SS_CHROME_BIN` | Ajustes de `.ss` |
 | `HOME`, `PATH` | Resolución de binarios y cookies; `PATH` debe incluir `~/.local/bin` y `~/.deno/bin` |
@@ -229,7 +231,7 @@ No hay dependencias Node para compilar; `pnpm` solo aplica al bot Node históric
 ## 9. Estado real de la VPS Alpine `buling` (2026-12-04)
 
 Instalados y OK: `ffmpeg`, `ffprobe`, `yt-dlp`, `deno`, `python3`, `pip3`,
-`fastfetch`, `convert`, `pdftotext`, `webpmux` y `dwebp`. `edge-tts` vive en
+`fastfetch`, `convert`, `pdftotext`, `webpmux`, `dwebp` y `jkanime 0.4.0`. `edge-tts` vive en
 un venv en `/mnt/hdd/venvs/edge-tts`, enlazado en `/usr/local/bin/edge-tts`.
 Paquetes apk: `ffmpeg`, `yt-dlp`, `python3`, `py3-pip`, `imagemagick`, `poppler-utils`, `libwebp-tools`.
 

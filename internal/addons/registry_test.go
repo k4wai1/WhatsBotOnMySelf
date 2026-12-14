@@ -22,6 +22,7 @@ func TestRegistroSinComandosDuplicados(t *testing.T) {
 	addons := []core.Addon{
 		Acortar{},
 		Add{},
+		Anime{},
 		AudioEditor{},
 		Bal{},
 		Ban{},
@@ -86,6 +87,7 @@ func TestRegistroSinComandosDuplicados(t *testing.T) {
 		Unzip{},
 		Voz{},
 		Wallpaper{},
+		Xst{},
 	}
 
 	for _, addon := range addons {
@@ -122,6 +124,7 @@ func TestAddonsComandosUnicos(t *testing.T) {
 	}{
 		{"Acortar", Acortar{}},
 		{"Add", Add{}},
+		{"Anime", Anime{}},
 		{"AudioEditor", AudioEditor{}},
 		{"Bal", Bal{}},
 		{"Ban", Ban{}},
@@ -186,6 +189,7 @@ func TestAddonsComandosUnicos(t *testing.T) {
 		{"Unzip", Unzip{}},
 		{"Voz", Voz{}},
 		{"Wallpaper", Wallpaper{}},
+		{"Xst", Xst{}},
 	}
 
 	for _, item := range addons {
@@ -211,6 +215,7 @@ func TestRegistroGlobalCompleto(t *testing.T) {
 	}{
 		{"Acortar", []string{"acortar", "short"}},
 		{"Add", []string{"add"}},
+		{"Anime", []string{"an", "anime"}},
 		{"AudioEditor", []string{"au"}},
 		{"Bal", []string{"bal"}},
 		{"Ban", []string{"ban"}},
@@ -274,6 +279,7 @@ func TestRegistroGlobalCompleto(t *testing.T) {
 		{"Unzip", []string{"unzip"}},
 		{"Voz", []string{"voz", "tts"}},
 		{"Wallpaper", []string{"wallpaper", "wp"}},
+		{"Xst", []string{"xst", "xsa"}},
 	}
 	router := core.DefaultRouter()
 	RegisterAll(router)

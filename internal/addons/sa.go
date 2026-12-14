@@ -1507,3 +1507,37 @@ func saSniffAudioMime(data []byte) string {
 	}
 	return "audio/ogg"
 }
+
+// saSendVideoSticker convierte un vídeo ya descargado en sticker con audio y
+// lo envía, sin pasar por el flujo de descarga de medios de WhatsApp.
+func saSendVideoSticker(ctx *core.Context, data []byte, args saArgs) error {
+	if ctx == nil || ctx.Client == nil {
+		return fmt.Errorf("cliente de WhatsApp no disponible")
+	}
+	visual := &saVisual{Data: data, Mimetype: "video/mp4", Animated: true, IsVideo: true}
+	plan := saPlanFor(true)
+	audioMax := plan.MaxAudio
+	visualDuration := args.Duration
+	if visualDuration <= 0 || visualDuration > saMaxVideoSeconds {
+		visualDuration = saMaxVideoSeconds
+	}
+	if args.Duration > 0 && args.Duration < audioMax {
+		audioMax = args.Duration
+	}
+
+	webp, ogg, seconds, err := saBuildFromVisual(visual, nil, 0, false, true,
+		plan, args, args.Start, visualDuration, audioMax)
+	if err != nil {
+		return err
+	}
+	webpResp, err := saUploadFn(ctx.Client, webp, whatsmeow.MediaImage)
+	if err != nil {
+		return fmt.Errorf("subiendo WebP: %w", err)
+	}
+	audioResp, err := saUploadFn(ctx.Client, ogg, whatsmeow.MediaAudio)
+	if err != nil {
+		return fmt.Errorf("subiendo OGG: %w", err)
+	}
+	msg := saBuildAudioSticker(webpResp, audioResp, seconds, true, saPTTEnabled(), saWrap134Enabled())
+	return ctx.SendMessage(msg)
+}
