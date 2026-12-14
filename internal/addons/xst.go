@@ -52,7 +52,8 @@ func xstVideoURL(tweet *twitterTweet) string {
 	if tweet == nil {
 		return ""
 	}
-	listas := [][]twitterMedia{tweet.Media.Videos, tweet.Media.All, tweet.Media.PhotosAndVideos, tweet.MediaExtended}
+	listas := [][]twitterMedia{tweet.Media.Videos, tweet.Media.All, tweet.Media.PhotosAndVideos,
+		tweet.MediaExtended, tweet.MediaExtendedSnake}
 	for _, lista := range listas {
 		for _, m := range lista {
 			if !twitterMediaEsVideo(m) {
@@ -63,8 +64,18 @@ func xstVideoURL(tweet *twitterTweet) string {
 			}
 		}
 	}
-	for _, m := range tweet.Media.All {
-		if url := m.bestURL(); url != "" && strings.Contains(strings.ToLower(url), ".mp4") {
+	for _, url := range tweet.MediaURLs {
+		if strings.Contains(strings.ToLower(url), ".mp4") {
+			return url
+		}
+	}
+	if len(tweet.Media.All) > 0 {
+		if url := tweet.Media.All[0].bestURL(); url != "" {
+			return url
+		}
+	}
+	if len(tweet.MediaExtendedSnake) > 0 {
+		if url := tweet.MediaExtendedSnake[0].bestURL(); url != "" {
 			return url
 		}
 	}

@@ -41,7 +41,6 @@ El `ffmpeg` debe tener soporte para `libwebp`, `libopus`, `libx264`
 | `fastfetch` | `fetch` | Genera la imagen de info del sistema | `apk add fastfetch` |
 | `convert` (ImageMagick) | `ft` | Convierte stickers a PNG/GIF | `apk add imagemagick` |
 | `pdftotext` (poppler) | `chat` | Extrae texto de PDFs citados | `apk add poppler-utils` |
-| `jkanime` | `an`/`anime` | Descarga episodios de jkanime | release `v0.4.0` musl x86_64 |
 | `edge-tts` | `voz` | TTS; instalar en venv y enlazar en PATH | `python3 -m venv /mnt/hdd/venvs/edge-tts` + `pip install edge-tts` |
 | `obscura` + Chrome/Chromium | `ss` | Capturas de pantalla (`SS_OBSCURA_BIN`, `SS_CHROME_BIN`) | **Pesado**: omitir en VPS pequeños |
 
@@ -112,7 +111,6 @@ STICKER_PACK_PUBLISHER=Mi Canal
 | Variable | Uso |
 |---|---|
 | `YTDLP_BIN` | Ruta explícita a `yt-dlp` |
-| `JKANIME_BIN` | Ruta explícita a `jkanime` (para `.an`) |
 | `EDGE_TTS_BIN` | Ruta explícita a `edge-tts` |
 | `SS_OBSCURA_BIN`, `SS_OBSCURA_TIMEOUT`, `SS_OBSCURA_STEALTH`, `SS_CHROME_BIN` | Ajustes de `.ss` |
 | `HOME`, `PATH` | Resolución de binarios y cookies; `PATH` debe incluir `~/.local/bin` y `~/.deno/bin` |
@@ -203,8 +201,7 @@ No hay dependencias Node para compilar; `pnpm` solo aplica al bot Node históric
   bots, logs, `TMPDIR` y caché de `apk`.
 - zram recomendado: 3× la RAM, `zstd`, prioridad 100 (persistir en
   `/etc/local.d/zram.start` y `rc-update add local default`).
-- `.an` descarga en `$TMPDIR/jkanime` y `.yt` en `$TMPDIR/ytdl`; con `TMPDIR=/mnt/hdd/tmp` ambos usan el HDD, no la raíz.
-- La VPS tiene IPv6 global (`2a11:6c7:3001:5d09::2/64`), pero `jkanime.net` sigue respondiendo 403 por IPv4 e IPv6: bloqueo por ASN, no por dirección. El CDN del vídeo sí funciona directo.
+- - La VPS tiene IPv6 global (`2a11:6c7:3001:5d09::2/64`), pero `jkanime.net` sigue respondiendo 403 por IPv4 e IPv6: bloqueo por ASN, no por dirección. El CDN del vídeo sí funciona directo.
 - `dl` permite hasta **2 GB** en disco (`min(2 GB, 60 % libre)`) pero solo
   envía a WhatsApp archivos de hasta **200 MB**; por encima responde con
   enlace directo para no agotar la RAM.
@@ -233,7 +230,7 @@ No hay dependencias Node para compilar; `pnpm` solo aplica al bot Node históric
 ## 9. Estado real de la VPS Alpine `buling` (2026-12-04)
 
 Instalados y OK: `ffmpeg`, `ffprobe`, `yt-dlp`, `deno`, `python3`, `pip3`,
-`fastfetch`, `convert`, `pdftotext`, `webpmux`, `dwebp` y `jkanime 0.4.0`. `edge-tts` vive en
+`fastfetch`, `convert`, `pdftotext`, `webpmux` y `dwebp`. `edge-tts` vive en
 un venv en `/mnt/hdd/venvs/edge-tts`, enlazado en `/usr/local/bin/edge-tts`.
 Paquetes apk: `ffmpeg`, `yt-dlp`, `python3`, `py3-pip`, `imagemagick`, `poppler-utils`, `libwebp-tools`.
 

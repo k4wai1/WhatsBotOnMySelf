@@ -114,12 +114,13 @@ type twitterTweet struct {
 	Quote        *twitterTweet   `json:"quote"`
 	Media        twitterMediaBag `json:"media"`
 
-	TweetID       string         `json:"tweetID"`
-	User          string         `json:"user"`
-	UserName      string         `json:"user_name"`
-	ScreenName    string         `json:"screen_name"`
-	MediaURLs     []string       `json:"mediaURLs"`
-	MediaExtended []twitterMedia `json:"mediaExtended"`
+	TweetID            string         `json:"tweetID"`
+	User               string         `json:"user"`
+	UserName           string         `json:"user_name"`
+	ScreenName         string         `json:"screen_name"`
+	MediaURLs          []string       `json:"mediaURLs"`
+	MediaExtended      []twitterMedia `json:"mediaExtended"`
+	MediaExtendedSnake []twitterMedia `json:"media_extended"`
 }
 
 type twitterAPIResponse struct {
@@ -181,6 +182,12 @@ func (t *twitterTweet) medias() []twitterMedia {
 		add(m)
 	}
 	for _, m := range t.Media.PhotosAndVideos {
+		add(m)
+	}
+	for _, m := range t.MediaExtended {
+		add(m)
+	}
+	for _, m := range t.MediaExtendedSnake {
 		add(m)
 	}
 	for _, m := range t.Media.Photos {

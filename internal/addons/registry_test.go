@@ -22,7 +22,6 @@ func TestRegistroSinComandosDuplicados(t *testing.T) {
 	addons := []core.Addon{
 		Acortar{},
 		Add{},
-		Anime{},
 		AudioEditor{},
 		Bal{},
 		Ban{},
@@ -124,7 +123,6 @@ func TestAddonsComandosUnicos(t *testing.T) {
 	}{
 		{"Acortar", Acortar{}},
 		{"Add", Add{}},
-		{"Anime", Anime{}},
 		{"AudioEditor", AudioEditor{}},
 		{"Bal", Bal{}},
 		{"Ban", Ban{}},
@@ -215,7 +213,6 @@ func TestRegistroGlobalCompleto(t *testing.T) {
 	}{
 		{"Acortar", []string{"acortar", "short"}},
 		{"Add", []string{"add"}},
-		{"Anime", []string{"an", "anime"}},
 		{"AudioEditor", []string{"au"}},
 		{"Bal", []string{"bal"}},
 		{"Ban", []string{"ban"}},

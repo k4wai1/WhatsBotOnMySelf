@@ -124,3 +124,32 @@ func TestXsaUsaMismoParser(t *testing.T) {
 		t.Fatalf("xstAudio se encarga de enviar: %#v", c.msgs)
 	}
 }
+
+func TestXstVideoURLVxtwitter(t *testing.T) {
+	tw := &twitterTweet{MediaExtendedSnake: []twitterMedia{{
+		Type: "gif", URL: "https://video.twimg.com/tweet_video/abc.mp4",
+	}}}
+	if url := xstVideoURL(tw); url != "https://video.twimg.com/tweet_video/abc.mp4" {
+		t.Fatalf("url=%q", url)
+	}
+	if len(tw.medias()) != 1 {
+		t.Fatalf("medias=%#v", tw.medias())
+	}
+}
+
+func TestXsaFlagBorder(t *testing.T) {
+	prevFetch, prevDL, prevAudio := xstFetch, xstDownload, xstAudio
+	xstFetch = func(string) (*twitterTweet, error) { return xstTweet(), nil }
+	xstDownload = func(string, int64) ([]byte, error) { return []byte("video-falso"), nil }
+	var got saArgs
+	xstAudio = func(_ *core.Context, _ []byte, a saArgs) error { got = a; return nil }
+	t.Cleanup(func() { xstFetch, xstDownload, xstAudio = prevFetch, prevDL, prevAudio })
+
+	ctx, _ := xstCtx("xsa", "https://x.com/u/status/123", "b")
+	if err := (Xst{}).Handle(ctx); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if got.Shape != "border" || got.Crop || got.Stretch {
+		t.Fatalf("args=%+v", got)
+	}
+}
