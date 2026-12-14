@@ -102,3 +102,39 @@ func TestAnArchivoGrandeComoDocumento(t *testing.T) {
 		t.Fatalf("esperaba documento: %#v", c.msgs)
 	}
 }
+
+func TestAnMenuYSeleccion(t *testing.T) {
+	_, cleanup := anSetup(t)
+	defer cleanup()
+	anRunner = func(dir string, args ...string) ([]byte, error) {
+		for _, a := range args {
+			if a == "search" {
+				return []byte(`{"items":[{"title":"Frieren","slug":"frieren","url":"u1","type":"Serie","status":"En emision"},{"title":"Frieren 2","slug":"frieren-2","url":"u2","type":"Serie","status":"Finalizado"}]}`), nil
+			}
+		}
+		out := "Episodio 01.mp4"
+		if err := os.WriteFile(filepath.Join(dir, out), []byte("video-falso"), 0o600); err != nil {
+			return nil, err
+		}
+		return []byte(`{"title":"Frieren","episodes":[{"number":1,"output":"` + out + `","status":"ok"}]}`), nil
+	}
+
+	ctx1, c1 := anCtx("frieren")
+	if err := (Anime{}).Handle(ctx1); err != nil {
+		t.Fatalf("buscar: %v", err)
+	}
+	if len(c1.msgs) != 1 {
+		t.Fatalf("menú=%#v", c1.msgs)
+	}
+	if c1.msgs[0].GetImageMessage() == nil && !strings.Contains(messageText(c1.msgs[0]), "Resultados de jkanime") {
+		t.Fatalf("menú=%#v", c1.msgs)
+	}
+
+	ctx2, c2 := anCtx("1")
+	if err := (Anime{}).Handle(ctx2); err != nil {
+		t.Fatalf("seleccionar: %v", err)
+	}
+	if len(c2.msgs) != 1 || c2.msgs[0].GetVideoMessage() == nil {
+		t.Fatalf("esperaba vídeo tras elegir: %#v", c2.msgs)
+	}
+}
