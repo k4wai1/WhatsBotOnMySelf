@@ -1,0 +1,517 @@
+package addons
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+
+	"whatsbot-go/internal/core"
+	"whatsbot-go/internal/store"
+)
+
+type rupaCapture struct {
+	texts     []string
+	reactions []string
+	stickers  []*waE2E.Message
+}
+
+func rupaCtx(c *rupaCapture, jid, cmd string, args ...string) *core.Context {
+	chat, _ := types.ParseJID(jid)
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: chat}},
+		Message: &waE2E.Message{Conversation: proto.String(cmd)},
+	}
+	return &core.Context{
+		Command: cmd, Args: args, Message: msg,
+		SendHook: func(m *waE2E.Message) error {
+			if m.GetStickerMessage() != nil {
+				c.stickers = append(c.stickers, m)
+			}
+			c.texts = append(c.texts, messageText(m))
+			return nil
+		},
+		ReactHook: func(e string) error { c.reactions = append(c.reactions, e); return nil },
+	}
+}
+
+func rupaSetup(t *testing.T) (*sql.DB, func()) {
+	dir := t.TempDir()
+	core.SetRoot(dir)
+	prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay := rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay
+	rupaDBPath = func() string { return filepath.Join(dir, "rupa.db") }
+	rupaStickersDir = func() string { return filepath.Join(dir, "stickers") }
+	rupaClient, rupaStoreDB = nil, nil
+	rupaBubbleDelay = 0
+	db, err := rupaOpenDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rupaStoreDB = db
+	return db, func() {
+		_ = db.Close()
+		rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay = prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay
+	}
+}
+
+func TestRupaCommands(t *testing.T) {
+	got := Rupa{}.Commands()
+	if len(got) != 1 || got[0] != "rupa" {
+		t.Fatalf("comandos=%#v", got)
+	}
+}
+
+func TestRupaDesactivadaPorDefecto(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	if rupaChatEnabled(db, "1205@g.us") {
+		t.Fatal("el grupo debía venir desactivado")
+	}
+	if rupaSetting(db, "dms", false) {
+		t.Fatal("los DMs debían venir desactivados")
+	}
+	if rupaSetting(db, "status", false) {
+		t.Fatal("el observer de estados debía venir desactivado")
+	}
+}
+
+func TestRupaOnOffSoloOwner(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+
+	no := &rupaCapture{}
+	_ = (Rupa{}).Handle(rupaCtx(no, "111@s.whatsapp.net", "rupa", "on"))
+	if len(no.reactions) != 1 || no.reactions[0] != "⛔" {
+		t.Fatalf("reacciones=%#v", no.reactions)
+	}
+
+	owner := &rupaCapture{}
+	chat, _ := types.ParseJID("1205@g.us")
+	sender, _ := types.ParseJID("58412345678@s.whatsapp.net")
+	oc := func(args ...string) *core.Context {
+		return &core.Context{
+			Command: "rupa", Args: args,
+			Message: &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}},
+				Message: &waE2E.Message{Conversation: proto.String("rupa " + strings.Join(args, " "))}},
+			SendHook:  func(m *waE2E.Message) error { owner.texts = append(owner.texts, messageText(m)); return nil },
+			ReactHook: func(e string) error { owner.reactions = append(owner.reactions, e); return nil },
+		}
+	}
+	_ = (Rupa{}).Handle(oc("on"))
+	if !rupaChatEnabled(db, "1205@g.us") {
+		t.Fatal("el dueño debía poder activar")
+	}
+	_ = (Rupa{}).Handle(oc("off"))
+	if rupaChatEnabled(db, "1205@g.us") {
+		t.Fatal("off no desactivó")
+	}
+	_ = (Rupa{}).Handle(oc("on", "dms"))
+	if !rupaSetting(db, "dms", false) {
+		t.Fatal("dms no se activó")
+	}
+	_ = (Rupa{}).Handle(oc("on", "status"))
+	if !rupaSetting(db, "status", false) {
+		t.Fatal("status no se activó")
+	}
+}
+
+func TestRupaAfinidadCompartida(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	jid := "584111111111@s.whatsapp.net"
+	rupaTouchUser(db, jid, "Ana", 20)
+	rupaTouchUser(db, jid, "Ana", 10)
+	_, _, affinity, interactions := rupaUser(db, jid)
+	if affinity != 30 || interactions != 2 {
+		t.Fatalf("affinity=%d interactions=%d", affinity, interactions)
+	}
+}
+
+func TestRupaLIDResuelve(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	st := store.New(filepath.Join(t.TempDir(), "store.json"))
+	st.Upsert("123@lid", map[string]any{"pn": "584222222222"})
+	chat, _ := types.ParseJID("1205@g.us")
+	sender, _ := types.ParseJID("123@lid")
+	ctx := &core.Context{Message: &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}},
+	}}
+	jid, number := rupaRealJID(ctx, st)
+	if jid != "584222222222@s.whatsapp.net" || number != "584222222222" {
+		t.Fatalf("jid=%q number=%q", jid, number)
+	}
+}
+
+func TestRupaSilencio(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaDecide = func(string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	p := &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, Forced: false}
+	rupaRespond(ctx, p)
+	if len(c.texts) != 0 || len(c.stickers) != 0 {
+		t.Fatalf("debía callar: %#v %#v", c.texts, c.stickers)
+	}
+	_ = db
+}
+
+func TestRupaRespondeBurbujas(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaDecide = func(string) (rupaDecision, error) {
+		return rupaDecision{Action: "reply", Bubbles: []string{"hola", "qué tal"}}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}})
+	if len(c.texts) != 2 || c.texts[0] != "hola" || c.texts[1] != "qué tal" {
+		t.Fatalf("textos=%#v", c.texts)
+	}
+}
+
+func TestRupaTope60Stickers(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	dir := rupaStickersDir()
+	_ = os.MkdirAll(dir, 0o755)
+	for i := 0; i < rupaMaxStickers+3; i++ {
+		name := filepath.Join(dir, "s"+string(rune('a'+i/60))+"_"+strconv.Itoa(i)+".webp")
+		_ = os.WriteFile(name, []byte("sticker"), 0o600)
+		_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,0,?)`, name, "s", i)
+	}
+	rupaEvictStickers(db, dir, 1<<20)
+	var count int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_stickers`).Scan(&count)
+	if count != rupaMaxStickers {
+		t.Fatalf("stickers=%d, esperaba %d", count, rupaMaxStickers)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != rupaMaxStickers {
+		t.Fatalf("archivos=%d", len(entries))
+	}
+}
+
+func TestRupaPodaAutomatica(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	prevStart, prevStop := rupaPruneStart, rupaPruneStop
+	rupaPruneStart, rupaPruneStop = 1024, 512
+	defer func() { rupaPruneStart, rupaPruneStop = prevStart, prevStop }()
+
+	dir := rupaStickersDir()
+	_ = os.MkdirAll(dir, 0o755)
+	big := filepath.Join(dir, "big.webp")
+	_ = os.WriteFile(big, make([]byte, 4096), 0o600)
+	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,0,?)`, big, "big", 1)
+
+	total, err := rupaPrune(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(big); !os.IsNotExist(err) {
+		t.Fatal("el sticker debía podarse")
+	}
+	if total > int64(rupaHardCapMB)*1024*1024 {
+		t.Fatalf("total=%d", total)
+	}
+}
+
+func TestRupaTTSConfig(t *testing.T) {
+	t.Setenv("RUPA_TTS_MODEL", "qwen/qwen-audio-3.1-tts-flash")
+	t.Setenv("RUPA_TTS_VOICE", "longanhuan_v3.1")
+	if !strings.Contains(rupaTTSModel(), "qwen-audio-3.1-tts-flash") {
+		t.Fatalf("modelo=%q", rupaTTSModel())
+	}
+	if rupaTTSVoice() != "longanhuan_v3.1" {
+		t.Fatalf("voz=%q", rupaTTSVoice())
+	}
+	if !strings.Contains(rupaTTSURL(), "/api/v1/audio/speech") {
+		t.Fatalf("url=%q", rupaTTSURL())
+	}
+}
+
+func TestRupaForzadoResponde(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaDecide = func(string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, Forced: true})
+	if len(c.texts) != 1 || c.texts[0] != "hola" {
+		t.Fatalf("textos=%#v", c.texts)
+	}
+}
+
+func TestRupaPerspectivaEInvalidacion(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaSetPerspective(db, "1205@g.us", "grupo tranquilo")
+	if got := rupaPerspective(db, "1205@g.us"); got != "grupo tranquilo" {
+		t.Fatalf("perspectiva=%q", got)
+	}
+	rupaAddMemory(db, "a@s.whatsapp.net", "1205@g.us", "trabaja en banco", 7, nil)
+	rupaInvalidateSimilar(db, "trabaja en otra empresa")
+	var invalid int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE invalid_at IS NOT NULL`).Scan(&invalid)
+	if invalid != 1 {
+		t.Fatalf("invalidadas=%d", invalid)
+	}
+}
+
+func TestRupaStickerPorDescripcion(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	dir := rupaStickersDir()
+	_ = os.MkdirAll(dir, 0o755)
+	a := filepath.Join(dir, "a.webp")
+	b := filepath.Join(dir, "b.webp")
+	_ = os.WriteFile(a, []byte("aaaa"), 0o600)
+	_ = os.WriteFile(b, []byte("bbbb"), 0o600)
+	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,5,1)`, a, "gato")
+	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,1,2)`, b, "perro feliz")
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "sticker")
+	if !rupaSendSticker(ctx, db, "perro") {
+		t.Fatal("no envió sticker")
+	}
+	if len(c.stickers) != 1 {
+		t.Fatalf("stickers=%d", len(c.stickers))
+	}
+	var uses int
+	_ = db.QueryRow(`SELECT uses FROM rupa_stickers WHERE file=?`, b).Scan(&uses)
+	if uses != 2 {
+		t.Fatalf("uses=%d", uses)
+	}
+}
+
+func TestRupaMeYStats(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+	rupaTouchUser(db, "58412345678@s.whatsapp.net", "Luis", 30)
+	c := &rupaCapture{}
+	_ = (Rupa{}).Handle(rupaCtx(c, "58412345678@s.whatsapp.net", "rupa", "me"))
+	if len(c.texts) != 1 || !strings.Contains(c.texts[0], "Luis") {
+		t.Fatalf("me=%#v", c.texts)
+	}
+	_ = (Rupa{}).Handle(rupaCtx(c, "58412345678@s.whatsapp.net", "rupa", "stats"))
+	if len(c.texts) != 2 || !strings.Contains(c.texts[1], "MB") {
+		t.Fatalf("stats=%#v", c.texts)
+	}
+}
+
+func TestRupaPerspectivaEnPrompt(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaSetPerspective(db, "1205@g.us", "grupo de tecnología")
+	var seen string
+	rupaDecide = func(prompt string) (rupaDecision, error) {
+		seen = prompt
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	chat, _ := types.ParseJID("1205@g.us")
+	rupaRespond(ctx, &rupaPending{Chat: chat, Sender: ctx.SenderJID(), Lines: []string{"hola"}})
+	if !strings.Contains(seen, "PERSPECTIVA") || !strings.Contains(seen, "grupo de tecnología") {
+		t.Fatalf("prompt=%q", seen)
+	}
+}
+
+func TestRupaBusquedaEmbedding(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaAddMemory(db, "a@s.whatsapp.net", "g", "trabaja en un banco", 6, rupaEmbed("trabaja en un banco"))
+	got := rupaSearchMemories(db, "banco", "a@s.whatsapp.net", 5)
+	if len(got) == 0 || !strings.Contains(got[0], "banco") {
+		t.Fatalf("memorias=%#v", got)
+	}
+}
+
+func TestRupaNoOwnerPrivados(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+	for _, args := range [][]string{{"on", "dms"}, {"on", "status"}, {"prune"}} {
+		c := &rupaCapture{}
+		_ = (Rupa{}).Handle(rupaCtx(c, "111@s.whatsapp.net", "rupa", args...))
+		if len(c.reactions) != 1 || c.reactions[0] != "⛔" {
+			t.Fatalf("args=%v reacciones=%#v", args, c.reactions)
+		}
+	}
+}
+
+func TestRupaReaccionYTopeBurbujas(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaDecide = func(string) (rupaDecision, error) {
+		return rupaDecision{Action: "reply", React: "❤️", Bubbles: []string{"1", "2", "3", "4"}}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}})
+	if len(c.reactions) != 1 || c.reactions[0] != "❤️" {
+		t.Fatalf("reacciones=%#v", c.reactions)
+	}
+	if len(c.texts) != 3 {
+		t.Fatalf("burbujas=%#v", c.texts)
+	}
+}
+
+func TestRupaAdminPuedeActivar(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	t.Setenv("OWNER_NUMBERS", "")
+	prev := wagoGroupInfoFn
+	wagoGroupInfoFn = func(*core.Context) (*types.GroupInfo, error) {
+		sender, _ := types.ParseJID("584444444444@s.whatsapp.net")
+		return &types.GroupInfo{Participants: []types.GroupParticipant{{JID: sender, IsAdmin: true}}}, nil
+	}
+	defer func() { wagoGroupInfoFn = prev }()
+
+	chat, _ := types.ParseJID("1205@g.us")
+	sender, _ := types.ParseJID("584444444444@s.whatsapp.net")
+	ctx := &core.Context{
+		Command: "rupa", Args: []string{"on"},
+		Message: &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}},
+			Message: &waE2E.Message{Conversation: proto.String("rupa on")}},
+		SendHook:  func(*waE2E.Message) error { return nil },
+		ReactHook: func(e string) error { return nil },
+	}
+	if err := (Rupa{}).Handle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !rupaChatEnabled(db, "1205@g.us") {
+		t.Fatal("el admin debía activar Rupa")
+	}
+}
+
+func TestRupaPruneForzado(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+	c := &rupaCapture{}
+	if err := (Rupa{}).Handle(rupaCtx(c, "58412345678@s.whatsapp.net", "rupa", "prune")); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.texts) != 1 || !strings.Contains(c.texts[0], "MB") {
+		t.Fatalf("textos=%#v", c.texts)
+	}
+}
+
+func TestRupaDebounceRafaga(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	prevDebounce := rupaDebounce
+	rupaDebounce = 20 * time.Millisecond
+	defer func() { rupaDebounce = prevDebounce }()
+	done := make(chan string, 1)
+	rupaDecide = func(prompt string) (rupaDecision, error) {
+		done <- prompt
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	rupaEnqueue(ctx, "uno", false)
+	rupaEnqueue(ctx, "dos", false)
+	var seen string
+	select {
+	case seen = <-done:
+		time.Sleep(100 * time.Millisecond)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no procesó la ráfaga")
+	}
+	if !strings.Contains(seen, "uno") || !strings.Contains(seen, "dos") {
+		t.Fatalf("no agrupó la ráfaga: %q", seen)
+	}
+}
+
+func TestRupaHerramientaBuscar(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	rupaAddMemory(db, "584333333333@s.whatsapp.net", "g", "le gusta el café", 6, nil)
+	calls := 0
+	rupaDecide = func(prompt string) (rupaDecision, error) {
+		calls++
+		if calls == 1 {
+			return rupaDecision{Action: "reply", Search: "café"}, nil
+		}
+		if !strings.Contains(prompt, "HERRAMIENTA buscar_historial") || !strings.Contains(prompt, "le gusta el café") {
+			t.Fatalf("prompt sin herramienta: %q", prompt)
+		}
+		return rupaDecision{Action: "reply", Text: "ok"}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}})
+	if calls != 2 || len(c.texts) != 1 {
+		t.Fatalf("calls=%d texts=%#v", calls, c.texts)
+	}
+}
+
+func TestRupaEstadoLikeYExpiracion(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	prev := rupaLLM
+	rupaLLM = func(string) (string, error) { return `{"like":true}`, nil }
+	defer func() { rupaLLM = prev }()
+	chat, _ := types.ParseJID("status@broadcast")
+	sender, _ := types.ParseJID("584555555555@s.whatsapp.net")
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "S1"},
+		Message: &waE2E.Message{Conversation: proto.String("mi estado")},
+	}
+	rupaObserveStatus(db, msg)
+	var liked int
+	var expires int64
+	_ = db.QueryRow(`SELECT liked,expires FROM rupa_states ORDER BY id DESC LIMIT 1`).Scan(&liked, &expires)
+	if liked != 1 || expires <= time.Now().UnixMilli() {
+		t.Fatalf("liked=%d expires=%d", liked, expires)
+	}
+	if expires-time.Now().UnixMilli() > int64(rupaStateTTL/time.Millisecond)+1000 {
+		t.Fatal("la expiración debe ser 48 h")
+	}
+}
+
+func TestRupaPresenceSinCliente(t *testing.T) {
+	jid, _ := types.ParseJID("1205@g.us")
+	rupaPresence(nil, jid, true)
+}
+
+func TestRupaWALYVacuum(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	var mode string
+	_ = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode)
+	if !strings.EqualFold(mode, "wal") {
+		t.Fatalf("journal_mode=%q", mode)
+	}
+	if _, err := db.Exec(`VACUUM`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRupaSemáforoTTS(t *testing.T) {
+	rupaTTSSem <- struct{}{}
+	select {
+	case rupaTTSSem <- struct{}{}:
+		<-rupaTTSSem
+		t.Fatal("el semáforo debía estar ocupado")
+	default:
+	}
+	<-rupaTTSSem
+}

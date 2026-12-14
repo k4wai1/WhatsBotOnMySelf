@@ -281,3 +281,10 @@ El init apunta `command=` a ese wrapper; el pidfile corresponde al wrapper.
 
 `test-stickers/` contiene WebP estáticos/animados con y sin alfa, GIF y audio
 generados localmente para reproducir casos sin depender de WhatsApp.
+
+## 10. Rupa
+
+- `rupa.db` (+ `-wal`/`-shm`) y `assets/stickers_rupa/` (techo 100 MB).
+- Voz: `OPENROUTER_API_KEY`, `RUPA_TTS_MODEL=qwen/qwen-audio-3.1-tts-flash`,
+  `RUPA_TTS_VOICE=longanhuan_v3.1`, proveedor `alibaba`.
+- Desactivada por defecto en grupos y DMs; `.rupa on` (admins/dueño).
