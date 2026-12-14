@@ -204,6 +204,7 @@ No hay dependencias Node para compilar; `pnpm` solo aplica al bot Node históric
 - zram recomendado: 3× la RAM, `zstd`, prioridad 100 (persistir en
   `/etc/local.d/zram.start` y `rc-update add local default`).
 - `.an` descarga en `$TMPDIR/jkanime` y `.yt` en `$TMPDIR/ytdl`; con `TMPDIR=/mnt/hdd/tmp` ambos usan el HDD, no la raíz.
+- La VPS tiene IPv6 global (`2a11:6c7:3001:5d09::2/64`), pero `jkanime.net` sigue respondiendo 403 por IPv4 e IPv6: bloqueo por ASN, no por dirección. El CDN del vídeo sí funciona directo.
 - `dl` permite hasta **2 GB** en disco (`min(2 GB, 60 % libre)`) pero solo
   envía a WhatsApp archivos de hasta **200 MB**; por encima responde con
   enlace directo para no agotar la RAM.
