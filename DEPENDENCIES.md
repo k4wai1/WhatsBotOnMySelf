@@ -203,6 +203,7 @@ No hay dependencias Node para compilar; `pnpm` solo aplica al bot Node históric
   bots, logs, `TMPDIR` y caché de `apk`.
 - zram recomendado: 3× la RAM, `zstd`, prioridad 100 (persistir en
   `/etc/local.d/zram.start` y `rc-update add local default`).
+- `.an` descarga en `$TMPDIR/jkanime` y `.yt` en `$TMPDIR/ytdl`; con `TMPDIR=/mnt/hdd/tmp` ambos usan el HDD, no la raíz.
 - `dl` permite hasta **2 GB** en disco (`min(2 GB, 60 % libre)`) pero solo
   envía a WhatsApp archivos de hasta **200 MB**; por encima responde con
   enlace directo para no agotar la RAM.
