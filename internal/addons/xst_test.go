@@ -153,3 +153,56 @@ func TestXsaFlagBorder(t *testing.T) {
 		t.Fatalf("args=%+v", got)
 	}
 }
+
+func TestXstConImagen(t *testing.T) {
+	prevFetch, prevDL, prevStatic := xstFetch, xstDownload, xstStickerStatic
+	xstFetch = func(string) (*twitterTweet, error) {
+		return &twitterTweet{Media: twitterMediaBag{All: []twitterMedia{{
+			Type: "photo", URL: "https://pbs.twimg.com/media/x.jpg",
+		}}}}, nil
+	}
+	xstDownload = func(url string, _ int64) ([]byte, error) {
+		if !strings.Contains(url, "pbs.twimg.com") {
+			t.Fatalf("url=%q", url)
+		}
+		return []byte("imagen-falsa"), nil
+	}
+	var ext string
+	xstStickerStatic = func(_ []byte, _ bool, _, _, _ string, _ int, e string, _ bool) ([]byte, error) {
+		ext = e
+		return []byte("RIFFfakeWEBP"), nil
+	}
+	t.Cleanup(func() { xstFetch, xstDownload, xstStickerStatic = prevFetch, prevDL, prevStatic })
+
+	ctx, c := xstCtx("xst", "https://x.com/u/status/123", "b")
+	if err := (Xst{}).Handle(ctx); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if ext != "jpg" {
+		t.Fatalf("ext=%q", ext)
+	}
+	if len(c.msgs) != 1 || c.msgs[0].GetStickerMessage() == nil {
+		t.Fatalf("esperaba sticker estático: %#v", c.msgs)
+	}
+	if c.msgs[0].GetStickerMessage().GetIsAnimated() {
+		t.Fatal("no debía ser animado")
+	}
+}
+
+func TestXsaImagenSinAudio(t *testing.T) {
+	prevFetch := xstFetch
+	xstFetch = func(string) (*twitterTweet, error) {
+		return &twitterTweet{Media: twitterMediaBag{All: []twitterMedia{{
+			Type: "photo", URL: "https://pbs.twimg.com/media/x.jpg",
+		}}}}, nil
+	}
+	t.Cleanup(func() { xstFetch = prevFetch })
+
+	ctx, c := xstCtx("xsa", "https://x.com/u/status/123")
+	if err := (Xst{}).Handle(ctx); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if len(c.msgs) != 1 || !strings.Contains(messageText(c.msgs[0]), "no tiene audio") {
+		t.Fatalf("textos=%#v", c.msgs)
+	}
+}

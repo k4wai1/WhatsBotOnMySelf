@@ -12,11 +12,12 @@ import (
 )
 
 var (
-	xstFetch    = func(id string) (*twitterTweet, error) { return twitterFetchFn(id) }
-	xstDownload = func(url string, limite int64) ([]byte, error) { return twitterDownload(url, limite) }
-	xstSticker  = stickersProcessAnimated
-	xstAudio    = saSendVideoSticker
-	errXstVideo = errors.New("el tweet no tiene vídeo")
+	xstFetch         = func(id string) (*twitterTweet, error) { return twitterFetchFn(id) }
+	xstDownload      = func(url string, limite int64) ([]byte, error) { return twitterDownload(url, limite) }
+	xstSticker       = stickersProcessAnimated
+	xstStickerStatic = stickersProcessStatic
+	xstAudio         = saSendVideoSticker
+	errXstVideo      = errors.New("el tweet no tiene vídeo")
 )
 
 type Xst struct{}
@@ -69,17 +70,56 @@ func xstVideoURL(tweet *twitterTweet) string {
 			return url
 		}
 	}
-	if len(tweet.Media.All) > 0 {
-		if url := tweet.Media.All[0].bestURL(); url != "" {
-			return url
-		}
-	}
-	if len(tweet.MediaExtendedSnake) > 0 {
-		if url := tweet.MediaExtendedSnake[0].bestURL(); url != "" {
-			return url
-		}
-	}
 	return ""
+}
+
+func xstMediaExt(raw string) string {
+	u := strings.ToLower(raw)
+	if i := strings.IndexByte(u, '?'); i >= 0 {
+		u = u[:i]
+	}
+	switch {
+	case strings.Contains(u, ".webp"):
+		return "webp"
+	case strings.Contains(u, ".png"):
+		return "png"
+	case strings.Contains(u, ".gif"):
+		return "gif"
+	case strings.Contains(u, ".jpeg"), strings.Contains(u, ".jpg"):
+		return "jpg"
+	}
+	return "jpg"
+}
+
+// xstPickMedia elige vídeo primero y luego imagen, con su tipo y extensión.
+func xstPickMedia(tweet *twitterTweet) (string, string, string) {
+	if url := xstVideoURL(tweet); url != "" {
+		return url, "video", "mp4"
+	}
+	if tweet == nil {
+		return "", "", ""
+	}
+	listas := [][]twitterMedia{tweet.Media.All, tweet.Media.PhotosAndVideos, tweet.Media.Photos,
+		tweet.MediaExtended, tweet.MediaExtendedSnake}
+	for _, lista := range listas {
+		for _, m := range lista {
+			url := m.bestURL()
+			if url == "" {
+				continue
+			}
+			tipo := strings.ToLower(m.Type + " " + m.ContentType)
+			if strings.Contains(tipo, "gif") || strings.Contains(tipo, "animated") {
+				return url, "gif", "gif"
+			}
+			return url, "image", xstMediaExt(url)
+		}
+	}
+	for _, url := range tweet.MediaURLs {
+		if url != "" {
+			return url, "image", xstMediaExt(url)
+		}
+	}
+	return "", "", ""
 }
 
 func (Xst) Handle(ctx *core.Context) error {
@@ -96,40 +136,61 @@ func (Xst) Handle(ctx *core.Context) error {
 	if err != nil {
 		return xstFail(ctx, fmt.Errorf("no pude leer el tweet: %w", err))
 	}
-	videoURL := xstVideoURL(tweet)
-	if videoURL == "" {
-		return ctx.Reply("❌ Ese tweet no tiene un vídeo descargable.")
+	mediaURL, kind, ext := xstPickMedia(tweet)
+	if mediaURL == "" {
+		return ctx.Reply("❌ Ese tweet no tiene imagen ni vídeo descargable.")
+	}
+	isAudio := strings.EqualFold(ctx.Command, "xsa")
+	if isAudio && kind != "video" {
+		if err := ctx.React("⚠️"); err != nil {
+			return err
+		}
+		return ctx.Reply("❌ Ese tweet no tiene audio; usa `.xst` para hacer el sticker.")
 	}
 
+	animated := kind == "video" || kind == "gif"
+	limite := int64(100 << 20)
+	if !animated {
+		limite = int64(twitterMaxImage)
+	}
 	if err := ctx.React("⏳"); err != nil {
 		return err
 	}
-	video, err := xstDownload(videoURL, 100<<20)
-	if err != nil || len(video) == 0 {
+	media, err := xstDownload(mediaURL, limite)
+	if err != nil || len(media) == 0 {
 		if err == nil {
 			err = errXstVideo
 		}
 		return xstFail(ctx, err)
 	}
 
-	if strings.EqualFold(ctx.Command, "xsa") {
-		if err := xstAudio(ctx, video, saParseArgs(flags)); err != nil {
+	if isAudio {
+		if err := xstAudio(ctx, media, saParseArgs(flags)); err != nil {
 			return xstFail(ctx, err)
 		}
 		return ctx.React("✅")
 	}
 
 	parsed := stickersParseArgs(flags)
-	out, err := xstSticker(video, parsed.Mode, parsed.Crop, parsed.Reverse, parsed.Shape,
-		"", stickersUniqueID(), "mp4", stickersAnimatedLimit, false, parsed.Stretch)
+	uid := stickersUniqueID()
+	var out []byte
+	var limit int
+	if animated {
+		out, err = xstSticker(media, parsed.Mode, parsed.Crop, parsed.Reverse, parsed.Shape,
+			"", uid, ext, stickersAnimatedLimit, kind == "gif", parsed.Stretch)
+		limit = stickersAnimatedLimit
+	} else {
+		out, err = xstStickerStatic(media, parsed.Crop, parsed.Shape, "", uid, stickersStaticLimit, ext, parsed.Stretch)
+		limit = stickersStaticLimit
+	}
 	if err != nil {
 		return xstFail(ctx, err)
 	}
-	final := stickersApplyExif(out, stickersAnimatedLimit)
-	if len(final) == 0 || len(final) > stickersAnimatedLimit {
+	final := stickersApplyExif(out, limit)
+	if len(final) == 0 || len(final) > limit {
 		return xstFail(ctx, fmt.Errorf("sticker fuera del límite"))
 	}
-	if err := ctx.SendSticker(final, true); err != nil {
+	if err := ctx.SendSticker(final, animated); err != nil {
 		return xstFail(ctx, err)
 	}
 	return ctx.React("✅")
