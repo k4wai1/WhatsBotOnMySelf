@@ -243,6 +243,62 @@ func TestRupaPodaAutomatica(t *testing.T) {
 	}
 }
 
+func TestRupaPresupuestoPodaAutomatica(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+
+	prevHard, prevStart, prevStop := rupaHardCap.Load(), rupaPruneStart.Load(), rupaPruneStop.Load()
+	rupaBudgetMu.Lock()
+	prevLast, prevHook := rupaBudgetLast, rupaBudgetHook
+	rupaBudgetLast = time.Time{}
+	rupaBudgetMu.Unlock()
+	defer func() {
+		rupaHardCap.Store(prevHard)
+		rupaPruneStart.Store(prevStart)
+		rupaPruneStop.Store(prevStop)
+		rupaBudgetMu.Lock()
+		rupaBudgetLast, rupaBudgetHook = prevLast, prevHook
+		rupaBudgetMu.Unlock()
+	}()
+
+	const (
+		hard  = 256 * 1024
+		start = 200 * 1024
+		stop  = 160 * 1024
+	)
+	rupaHardCap.Store(hard)
+	rupaPruneStart.Store(start)
+	rupaPruneStop.Store(stop)
+
+	var mu sync.Mutex
+	llamadas := 0
+	real := rupaBudgetHook
+	rupaBudgetMu.Lock()
+	rupaBudgetHook = func(d *sql.DB) {
+		mu.Lock()
+		llamadas++
+		mu.Unlock()
+		real(d)
+	}
+	rupaBudgetMu.Unlock()
+
+	blob := make([]byte, 96*1024)
+	for i := 0; i < 6; i++ {
+		rupaAddMemory(db, "u@s.whatsapp.net", "g", fmt.Sprintf("hecho %d", i), 9, blob)
+	}
+
+	mu.Lock()
+	hookCalls := llamadas
+	mu.Unlock()
+	if hookCalls == 0 {
+		t.Fatal("el hook de presupuesto no fue llamado")
+	}
+	_, _, total := rupaUsage(db)
+	if total > hard {
+		t.Fatalf("uso final %d supera el techo duro %d", total, hard)
+	}
+}
+
 func TestRupaTTSConfig(t *testing.T) {
 	t.Setenv("RUPA_TTS_MODEL", "qwen/qwen-audio-3.1-tts-flash")
 	t.Setenv("RUPA_TTS_VOICE", "longanhuan_v3.1")

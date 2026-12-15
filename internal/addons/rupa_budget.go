@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -41,21 +42,62 @@ func rupaNeedPrune(total int64) bool {
 	return total >= rupaPruneStart.Load() || total > rupaHardCap.Load()
 }
 
+// Hook de presupuesto: se dispara tras insertar memorias o stickers para
+// mantener el uso por debajo del techo duro. Es una variable inyectable para
+// que los tests puedan observarlo o sustituirlo.
+var (
+	rupaBudgetMu     sync.Mutex
+	rupaBudgetLast   time.Time
+	rupaBudgetMinGap = 250 * time.Millisecond
+	rupaBudgetHook   = rupaBudgetCheck
+)
+
+// rupaBudgetCheck comprueba el uso de forma barata y poda cuando hace falta.
+// Serializa las podas con un mutex y aplica un rate-limit para no repetirlas
+// en cada inserción; si ya se superó el techo duro no aplica el rate-limit.
+func rupaBudgetCheck(db *sql.DB) {
+	if db == nil {
+		return
+	}
+	_, _, total := rupaUsage(db)
+	if !rupaNeedPrune(total) {
+		return
+	}
+	critical := total > rupaHardCap.Load()
+
+	rupaBudgetMu.Lock()
+	defer rupaBudgetMu.Unlock()
+	if !critical && time.Since(rupaBudgetLast) < rupaBudgetMinGap {
+		return
+	}
+	if _, _, total = rupaUsage(db); !rupaNeedPrune(total) {
+		return
+	}
+	rupaBudgetLast = time.Now()
+	if _, err := rupaPrune(db, false); err != nil {
+		slogRupa("poda por presupuesto", err)
+	}
+}
+
 // rupaPrune mantiene el conjunto por debajo del techo duro.
 func rupaPrune(db *sql.DB, force bool) (int64, error) {
-	dbBytes, stickerBytes, total := rupaUsage(db)
-	_ = stickerBytes
+	_, _, total := rupaUsage(db)
 	if !force && !rupaNeedPrune(total) {
 		return total, nil
 	}
-	_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	now := time.Now().UnixMilli()
-	_, _ = db.Exec(`DELETE FROM rupa_states WHERE expires IS NOT NULL AND expires < ?`, now)
-	_, _ = db.Exec(`DELETE FROM rupa_memories WHERE invalid_at IS NOT NULL`)
 
-	var rows *sql.Rows
-	var err error
-	rows, err = db.Query(`SELECT id,fact FROM rupa_memories WHERE importance<=5 ORDER BY created ASC LIMIT 200`)
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		slogRupa("checkpoint", err)
+	}
+	now := time.Now().UnixMilli()
+	if _, err := db.Exec(`DELETE FROM rupa_states WHERE expires IS NOT NULL AND expires < ?`, now); err != nil {
+		slogRupa("limpiar estados", err)
+	}
+	if _, err := db.Exec(`DELETE FROM rupa_memories WHERE invalid_at IS NOT NULL`); err != nil {
+		slogRupa("limpiar memorias invalidadas", err)
+	}
+
+	rows, err := db.Query(`SELECT id,fact FROM rupa_memories WHERE importance<=5 ORDER BY created ASC LIMIT 200`)
 	if err == nil {
 		type low struct {
 			id   int64
@@ -75,26 +117,58 @@ func rupaPrune(db *sql.DB, force bool) (int64, error) {
 				facts = append(facts, it.fact)
 			}
 			if summary, e := rupaSummarizeMemories(context.Background(), facts); e == nil && summary != "" {
-				rupaAddMemory(db, "", "", summary, 6, nil)
+				rupaInsertMemory(db, "", "", summary, 6, nil)
 			}
 			for _, it := range items {
-				_, _ = db.Exec(`DELETE FROM rupa_memories WHERE id=?`, it.id)
+				if _, e := db.Exec(`DELETE FROM rupa_memories WHERE id=?`, it.id); e != nil {
+					slogRupa("borrar memoria resumida", e)
+				}
 			}
 		}
+	} else {
+		slogRupa("leer memorias para resumir", err)
 	}
 
-	dbBytes, stickerBytes, total = rupaUsage(db)
+	dbBytes, _, total := rupaUsage(db)
 	if total > rupaPruneStop.Load() {
-		_, _ = db.Exec(`DELETE FROM rupa_memories WHERE id IN (
-			SELECT id FROM rupa_memories ORDER BY importance ASC, created ASC LIMIT 200)`)
+		if _, err := db.Exec(`DELETE FROM rupa_memories WHERE id IN (
+			SELECT id FROM rupa_memories ORDER BY importance ASC, created ASC LIMIT 200)`); err != nil {
+			slogRupa("borrar memorias por techo blando", err)
+		}
 	}
-	if total > rupaPruneStop.Load() {
+	if _, _, total = rupaUsage(db); total > rupaPruneStop.Load() {
 		rupaEvictStickers(db, rupaStickersDir(), rupaPruneStop.Load()-dbBytes)
 	}
-	_, _ = db.Exec(`VACUUM`)
-	dbBytes, stickerBytes, total = rupaUsage(db)
-	if total > rupaHardCap.Load() {
-		return total, fmt.Errorf("rupa supera el techo de %d MB tras la poda: %d", rupaGetConfig().Tuning.HardLimitMB, total)
+	if _, err := db.Exec(`VACUUM`); err != nil {
+		slogRupa("VACUUM", err)
+	}
+
+	hardCap := rupaHardCap.Load()
+	_, _, total = rupaUsage(db)
+	for total > hardCap {
+		before := total
+		res, err := db.Exec(`DELETE FROM rupa_memories WHERE id IN (
+			SELECT id FROM rupa_memories ORDER BY importance ASC, created ASC LIMIT 200)`)
+		if err != nil {
+			return total, fmt.Errorf("rupa: borrado de emergencia de memorias: %w", err)
+		}
+		deleted, _ := res.RowsAffected()
+		if deleted == 0 {
+			rupaEvictStickers(db, rupaStickersDir(), 0)
+		}
+		if _, err := db.Exec(`VACUUM`); err != nil {
+			return total, fmt.Errorf("rupa: VACUUM de emergencia: %w", err)
+		}
+		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			slogRupa("checkpoint de emergencia", err)
+		}
+		_, _, total = rupaUsage(db)
+		if deleted == 0 && total >= before {
+			break
+		}
+	}
+	if total > hardCap {
+		return total, fmt.Errorf("rupa supera el techo de %d MB tras la poda: %d", hardCap/(1024*1024), total)
 	}
 	return total, nil
 }

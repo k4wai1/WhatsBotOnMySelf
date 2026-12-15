@@ -72,7 +72,9 @@ func rupaInit(client *whatsmeow.Client, st *store.Store) error {
 				defer func() { _ = recover() }()
 				db := rupaCurrentDB()
 				if db != nil {
-					_, _ = rupaPrune(db, false)
+					if _, err := rupaPrune(db, false); err != nil {
+						slogRupa("poda periódica", err)
+					}
 				}
 			}()
 		}

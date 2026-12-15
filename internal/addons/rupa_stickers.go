@@ -109,32 +109,38 @@ func rupaSaveSticker(db *sql.DB, data []byte, description string) bool {
 	}
 	hash := rupaStickerHash(data)
 
-	rupaStickerMu.Lock()
-	defer rupaStickerMu.Unlock()
-	now := time.Now().UnixMilli()
-	rupaStickerSeq++
+	// El hook se ejecuta fuera de rupaStickerMu: rupaPrune -> rupaEvictStickers
+	// retoma ese mutex y, de llamarlo aquí dentro, se produciría un deadlock.
+	saved := func() bool {
+		rupaStickerMu.Lock()
+		defer rupaStickerMu.Unlock()
+		now := time.Now().UnixMilli()
+		rupaStickerSeq++
 
-	var existing int64
-	err := db.QueryRow(`SELECT id FROM rupa_stickers WHERE hash=? LIMIT 1`, hash).Scan(&existing)
-	if err == nil {
-		_, _ = db.Exec(`UPDATE rupa_stickers SET last_used=?,uses=uses+1 WHERE id=?`, now, existing)
-		return false
-	}
-	if err := os.MkdirAll(rupaStickersDir(), 0o700); err != nil {
-		return false
-	}
-	name := fmt.Sprintf("rupa_%d_%d.webp", now, rupaStickerSeq)
-	path := filepath.Join(rupaStickersDir(), name)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return false
-	}
-	if _, err := db.Exec(`INSERT INTO rupa_stickers(file,description,uses,hash,last_used,created) VALUES(?,?,0,?,?,?)`,
-		path, description, hash, now, now); err != nil {
-		_ = os.Remove(path)
-		return false
-	}
-	rupaEvictStickersLocked(db, rupaStickersDir(), math.MaxInt64)
-	return true
+		var existing int64
+		err := db.QueryRow(`SELECT id FROM rupa_stickers WHERE hash=? LIMIT 1`, hash).Scan(&existing)
+		if err == nil {
+			_, _ = db.Exec(`UPDATE rupa_stickers SET last_used=?,uses=uses+1 WHERE id=?`, now, existing)
+			return false
+		}
+		if err := os.MkdirAll(rupaStickersDir(), 0o700); err != nil {
+			return false
+		}
+		name := fmt.Sprintf("rupa_%d_%d.webp", now, rupaStickerSeq)
+		path := filepath.Join(rupaStickersDir(), name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			return false
+		}
+		if _, err := db.Exec(`INSERT INTO rupa_stickers(file,description,uses,hash,last_used,created) VALUES(?,?,0,?,?,?)`,
+			path, description, hash, now, now); err != nil {
+			_ = os.Remove(path)
+			return false
+		}
+		rupaEvictStickersLocked(db, rupaStickersDir(), math.MaxInt64)
+		return true
+	}()
+	rupaBudgetHook(db)
+	return saved
 }
 
 func rupaFirstFrame(data []byte) []byte {

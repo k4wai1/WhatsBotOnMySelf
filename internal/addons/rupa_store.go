@@ -180,7 +180,7 @@ func slogRupa(what string, err error) {
 	slog.Error("❌ [rupa] "+what, "error", err)
 }
 
-func rupaAddMemory(db *sql.DB, userJID, chatJID, fact string, importance int, embedding []byte) {
+func rupaInsertMemory(db *sql.DB, userJID, chatJID, fact string, importance int, embedding []byte) {
 	if strings.TrimSpace(fact) == "" {
 		return
 	}
@@ -195,6 +195,11 @@ func rupaAddMemory(db *sql.DB, userJID, chatJID, fact string, importance int, em
 	if err != nil {
 		slogRupa("guardar memoria", err)
 	}
+}
+
+func rupaAddMemory(db *sql.DB, userJID, chatJID, fact string, importance int, embedding []byte) {
+	rupaInsertMemory(db, userJID, chatJID, fact, importance, embedding)
+	rupaBudgetHook(db)
 }
 
 var rupaStopwords = map[string]struct{}{
