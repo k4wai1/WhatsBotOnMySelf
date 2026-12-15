@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -425,6 +426,29 @@ var (
 	rupaTTSSem      = make(chan struct{}, 1)
 )
 
+var rupaJIDPattern = regexp.MustCompile(`\(@([^)\s]+)\)`)
+
+// rupaParticipantJIDs extrae los JIDs reales de las líneas de historial con
+// formato "[HH:MM] nombre (@jid): texto".
+func rupaParticipantJIDs(lines []string) []string {
+	seen := map[string]struct{}{}
+	out := []string{}
+	for _, line := range lines {
+		for _, m := range rupaJIDPattern.FindAllStringSubmatch(line, -1) {
+			j := strings.TrimSpace(m[1])
+			if j == "" {
+				continue
+			}
+			if _, ok := seen[j]; ok {
+				continue
+			}
+			seen[j] = struct{}{}
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
 func rupaRespond(ctx *core.Context, p *rupaPending) {
 	db := rupaCurrentDB()
 	if db == nil || len(p.Lines) == 0 {
@@ -442,6 +466,7 @@ func rupaRespond(ctx *core.Context, p *rupaPending) {
 		name = number
 	}
 	memories := rupaSearchMemories(db, strings.Join(p.Lines, " "), jid, 5)
+	states := rupaActiveStates(db, rupaParticipantJIDs(p.Lines))
 	stickers := rupaStickerCatalog(db)
 	perspective := rupaPerspective(db, p.Chat.String())
 	owner := rupaOwnerPrompt()
@@ -450,6 +475,7 @@ PERSPECTIVA DE RUPA SOBRE ESTE CHAT: %s
 USUARIO: %s (jid real: %s, nombre: %s, afinidad: %d, interacciones: %d, opinión: %s)
 DUEÑO: %s (RUPA_OWNER_NAME=%s)
 RECUERDOS: %s
+ESTADOS VIGENTES: %s
 STICKERS DISPONIBLES: %s
 MENSAJES RECIENTES:
 - %s
@@ -458,7 +484,7 @@ Decide si respondes. Devuelve SOLO JSON con:
 {"action":"reply|ignore","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","send_voice":false,"want_voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
 %s`,
 		p.Chat.String(), perspective, jid, jid, name, affinity, interactions, opinion, owner, rupaOwnerName(),
-		strings.Join(memories, " | "), strings.Join(stickers, " | "), rupaGetConfig().System1Rules, strings.Join(p.Lines, "\n- "))
+		strings.Join(memories, " | "), strings.Join(states, " | "), strings.Join(stickers, " | "), rupaGetConfig().System1Rules, strings.Join(p.Lines, "\n- "))
 
 	decision, err := rupaDecide(runCtx, prompt)
 	if err != nil {
@@ -492,8 +518,7 @@ Decide si respondes. Devuelve SOLO JSON con:
 		rupaSetPerspective(db, p.Chat.String(), decision.Perspective)
 	}
 	if decision.Mark != "" {
-		rupaInvalidateSimilar(db, decision.Mark)
-		rupaAddMemory(db, jid, p.Chat.String(), decision.Mark, decision.Importance, rupaEmbed(decision.Mark))
+		rupaAddMemory(db, jid, p.Chat.String(), decision.Mark, decision.Importance, rupaTokenBlob(decision.Mark))
 	}
 	explicitVoice := false
 	for _, line := range p.Lines {

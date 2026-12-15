@@ -2,7 +2,6 @@ package addons
 
 import (
 	"database/sql"
-	"encoding/binary"
 	"log/slog"
 	"math"
 	"os"
@@ -11,7 +10,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
+	"golang.org/x/text/unicode/norm"
 	_ "modernc.org/sqlite"
 
 	"whatsbot-go/internal/core"
@@ -180,60 +181,212 @@ func rupaAddMemory(db *sql.DB, userJID, chatJID, fact string, importance int, em
 	}
 }
 
-func rupaSearchMemories(db *sql.DB, query, userJID string, limit int) []string {
-	if limit <= 0 {
-		limit = 5
-	}
-	like := "%" + strings.TrimSpace(query) + "%"
-	rows, err := db.Query(`SELECT fact FROM rupa_memories WHERE invalid_at IS NULL AND (?='' OR user_jid=?)
-		AND fact LIKE ? ORDER BY importance DESC, id DESC LIMIT ?`, userJID, userJID, like, limit)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		var fact string
-		if rows.Scan(&fact) == nil {
-			out = append(out, fact)
+var rupaStopwords = map[string]struct{}{
+	"a": {}, "al": {}, "algo": {}, "algun": {}, "alguna": {}, "algunas": {}, "alguno": {}, "algunos": {},
+	"ante": {}, "antes": {}, "aquel": {}, "aquella": {}, "aquellas": {}, "aquello": {}, "aquellos": {},
+	"aqui": {}, "asi": {}, "aun": {}, "bajo": {}, "bastante": {}, "bien": {}, "cada": {}, "casi": {},
+	"como": {}, "con": {}, "contra": {}, "cual": {}, "cuales": {}, "cualquier": {}, "cuando": {},
+	"cuanto": {}, "cuanta": {}, "de": {}, "del": {}, "demas": {}, "desde": {}, "donde": {}, "dos": {},
+	"el": {}, "ella": {}, "ellas": {}, "ello": {}, "ellos": {}, "en": {}, "entre": {}, "era": {},
+	"erais": {}, "eran": {}, "eras": {}, "eres": {}, "es": {}, "esa": {}, "esas": {}, "ese": {},
+	"eso": {}, "esos": {}, "esta": {}, "estaba": {}, "estado": {}, "estamos": {}, "estan": {},
+	"estar": {}, "estas": {}, "este": {}, "esto": {}, "estos": {}, "estoy": {}, "fue": {}, "fueron": {},
+	"ha": {}, "haber": {}, "habia": {}, "han": {}, "has": {}, "hasta": {}, "hay": {}, "he": {},
+	"hemos": {}, "hola": {}, "la": {}, "las": {}, "le": {}, "les": {}, "lo": {}, "los": {}, "mas": {},
+	"me": {}, "mi": {}, "mis": {}, "mucho": {}, "muy": {}, "nada": {}, "ni": {}, "no": {}, "nos": {},
+	"nosotros": {}, "nuestra": {}, "nuestro": {}, "o": {}, "os": {}, "otra": {}, "otras": {}, "otro": {},
+	"otros": {}, "para": {}, "pero": {}, "poco": {}, "por": {}, "porque": {}, "que": {}, "quien": {},
+	"quienes": {}, "se": {}, "sea": {}, "segun": {}, "ser": {}, "si": {}, "sin": {}, "sobre": {},
+	"sois": {}, "somos": {}, "son": {}, "soy": {}, "su": {}, "sus": {}, "tambien": {}, "tanto": {},
+	"te": {}, "tiene": {}, "tienen": {}, "todo": {}, "todos": {}, "tu": {}, "tus": {}, "un": {},
+	"una": {}, "unas": {}, "uno": {}, "unos": {}, "usted": {}, "ustedes": {}, "vosotros": {},
+	"vuestra": {}, "vuestro": {}, "y": {}, "ya": {}, "yo": {},
+}
+
+// rupaNormalize pasa a minúsculas, descompone y elimina tildes/diacríticos,
+// dejando solo letras y dígitos separados por espacios.
+func rupaNormalize(text string) string {
+	text = norm.NFD.String(strings.ToLower(text))
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Mn, r):
+			continue
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			b.WriteRune(r)
+		default:
+			b.WriteByte(' ')
 		}
 	}
-	if len(out) == 0 && strings.TrimSpace(query) != "" {
-		out = rupaSearchByEmbedding(db, query, userJID, limit)
+	return b.String()
+}
+
+// rupaTokenize conserva repeticiones (para TF) y descarta stopwords.
+func rupaTokenize(text string) []string {
+	words := strings.Fields(rupaNormalize(text))
+	out := make([]string, 0, len(words))
+	for _, w := range words {
+		if len([]rune(w)) < 2 {
+			continue
+		}
+		if _, stop := rupaStopwords[w]; stop {
+			continue
+		}
+		out = append(out, w)
 	}
 	return out
 }
 
-func rupaSearchByEmbedding(db *sql.DB, query, userJID string, limit int) []string {
-	q := rupaEmbed(query)
-	if len(q) == 0 {
+func rupaUniqueTokens(tokens []string) []string {
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+// rupaTokenBlob guarda los tokens normalizados en la columna embedding.
+// El scoring real siempre se recalcula desde fact para tolerar blobs viejos.
+func rupaTokenBlob(text string) []byte {
+	tokens := rupaTokenize(text)
+	if len(tokens) == 0 {
 		return nil
 	}
-	rows, err := db.Query(`SELECT fact,embedding FROM rupa_memories WHERE invalid_at IS NULL AND embedding IS NOT NULL
-		AND (?='' OR user_jid=?) ORDER BY importance DESC, id DESC LIMIT 200`, userJID, userJID)
+	return []byte(strings.Join(tokens, " "))
+}
+
+type rupaMemoryDoc struct {
+	fact       string
+	importance int
+	created    int64
+	tf         map[string]int
+	length     int
+}
+
+type rupaScoredMemory struct {
+	fact  string
+	score float64
+	imp   int
+	at    int64
+}
+
+// rupaSearchMemories implementa BM25 sobre el texto `fact` de los recuerdos
+// válidos, combinado con importancia y recencia.
+func rupaSearchMemories(db *sql.DB, query, userJID string, limit int) []string {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := db.Query(`SELECT fact,importance,COALESCE(created,0) FROM rupa_memories
+		WHERE invalid_at IS NULL AND (?='' OR user_jid=?)
+		ORDER BY importance DESC, id DESC LIMIT 2000`, userJID, userJID)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
-	type scored struct {
-		fact  string
-		score float64
-	}
-	all := []scored{}
+
+	docs := []rupaMemoryDoc{}
 	for rows.Next() {
 		var fact string
-		var blob []byte
-		if rows.Scan(&fact, &blob) != nil || len(blob) != len(q) {
+		var importance int
+		var created int64
+		if rows.Scan(&fact, &importance, &created) != nil {
 			continue
 		}
-		all = append(all, scored{fact: fact, score: rupaCosine(q, blob)})
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })
-	out := []string{}
-	for _, s := range all {
-		if s.score <= 0.01 {
-			break
+		tokens := rupaTokenize(fact)
+		if len(tokens) == 0 {
+			continue
 		}
+		tf := make(map[string]int, len(tokens))
+		for _, t := range tokens {
+			tf[t]++
+		}
+		docs = append(docs, rupaMemoryDoc{
+			fact: fact, importance: importance, created: created, tf: tf, length: len(tokens),
+		})
+	}
+	if len(docs) == 0 {
+		return nil
+	}
+
+	now := time.Now().UnixMilli()
+	qTokens := rupaUniqueTokens(rupaTokenize(query))
+	if len(qTokens) == 0 {
+		return rupaRankWithoutQuery(docs, limit)
+	}
+
+	const (
+		bm25K1     = 1.2
+		bm25B      = 0.75
+		impWeight  = 0.35
+		recWeight  = 0.25
+		recHalfDay = 30.0
+	)
+	df := make(map[string]int, len(qTokens))
+	totalLen := 0
+	for _, d := range docs {
+		totalLen += d.length
+		for _, t := range qTokens {
+			if d.tf[t] > 0 {
+				df[t]++
+			}
+		}
+	}
+	n := float64(len(docs))
+	avgLen := float64(totalLen) / n
+	if avgLen <= 0 {
+		avgLen = 1
+	}
+
+	scored := make([]rupaScoredMemory, 0, len(docs))
+	for _, d := range docs {
+		var term float64
+		matches := 0
+		for _, t := range qTokens {
+			tf := float64(d.tf[t])
+			if tf == 0 {
+				continue
+			}
+			matches++
+			idf := math.Log(1 + (n-float64(df[t])+0.5)/(float64(df[t])+0.5))
+			dl := float64(d.length)
+			term += idf * (tf * (bm25K1 + 1)) / (tf + bm25K1*(1-bm25B+bm25B*dl/avgLen))
+		}
+		if matches == 0 {
+			continue
+		}
+		imp := float64(d.importance) / 10.0
+		rec := 0.0
+		if d.created > 0 {
+			ageDays := float64(now-d.created) / float64(24*time.Hour/time.Millisecond)
+			if ageDays < 0 {
+				ageDays = 0
+			}
+			rec = math.Exp(-ageDays / recHalfDay)
+		}
+		scored = append(scored, rupaScoredMemory{
+			fact: d.fact, score: term + impWeight*imp + recWeight*rec, imp: d.importance, at: d.created,
+		})
+	}
+	if len(scored) == 0 {
+		return nil
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score == scored[j].score {
+			if scored[i].imp == scored[j].imp {
+				return scored[i].at > scored[j].at
+			}
+			return scored[i].imp > scored[j].imp
+		}
+		return scored[i].score > scored[j].score
+	})
+	out := make([]string, 0, minInt(len(scored), limit))
+	for _, s := range scored {
 		out = append(out, s.fact)
 		if len(out) >= limit {
 			break
@@ -242,19 +395,57 @@ func rupaSearchByEmbedding(db *sql.DB, query, userJID string, limit int) []strin
 	return out
 }
 
-func rupaCosine(a, b []byte) float64 {
-	var dot, na, nb float64
-	for i := 0; i+4 <= len(a) && i+4 <= len(b); i += 4 {
-		x := float64(math.Float32frombits(binary.LittleEndian.Uint32(a[i:])))
-		y := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[i:])))
-		dot += x * y
-		na += x * x
-		nb += y * y
+// rupaRankWithoutQuery devuelve los recuerdos más importantes/recientes cuando
+// la consulta no aporta términos útiles (todo stopwords).
+func rupaRankWithoutQuery(docs []rupaMemoryDoc, limit int) []string {
+	sort.SliceStable(docs, func(i, j int) bool {
+		if docs[i].importance == docs[j].importance {
+			return docs[i].created > docs[j].created
+		}
+		return docs[i].importance > docs[j].importance
+	})
+	out := make([]string, 0, minInt(len(docs), limit))
+	for _, d := range docs {
+		out = append(out, d.fact)
+		if len(out) >= limit {
+			break
+		}
 	}
-	if na == 0 || nb == 0 {
-		return 0
+	return out
+}
+
+func rupaActiveStates(db *sql.DB, jids []string) []string {
+	if len(jids) == 0 {
+		return nil
 	}
-	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(jids)), ",")
+	args := make([]any, 0, len(jids)+1)
+	args = append(args, time.Now().UnixMilli())
+	for _, j := range jids {
+		args = append(args, j)
+	}
+	rows, err := db.Query(`SELECT author,summary FROM rupa_states
+		WHERE expires IS NOT NULL AND expires > ? AND author IN (`+placeholders+`)
+		ORDER BY created DESC LIMIT 20`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	seen := map[string]struct{}{}
+	out := []string{}
+	for rows.Next() {
+		var author, summary string
+		if rows.Scan(&author, &summary) != nil || strings.TrimSpace(summary) == "" {
+			continue
+		}
+		key := author + "\x00" + summary
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, author+": "+summary)
+	}
+	return out
 }
 
 func rupaInvalidateMemory(db *sql.DB, id int64) {
@@ -280,32 +471,4 @@ func rupaPerspective(db *sql.DB, chat string) string {
 	var text string
 	_ = db.QueryRow(`SELECT COALESCE(perspective,'') FROM rupa_chats WHERE jid=?`, chat).Scan(&text)
 	return text
-}
-
-func rupaEmbed(text string) []byte {
-	const dims = 32
-	vec := make([]float32, dims)
-	for _, r := range strings.ToLower(text) {
-		if r >= 'a' && r <= 'z' {
-			vec[int(r-'a')%dims]++
-		}
-	}
-	buf := make([]byte, dims*4)
-	for i, v := range vec {
-		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
-	}
-	return buf
-}
-
-func rupaInvalidateSimilar(db *sql.DB, fact string) {
-	words := strings.Fields(strings.ToLower(fact))
-	if len(words) == 0 {
-		return
-	}
-	key := words[0]
-	if len(key) < 4 {
-		return
-	}
-	_, _ = db.Exec(`UPDATE rupa_memories SET invalid_at=? WHERE invalid_at IS NULL AND fact LIKE ?`,
-		time.Now().UnixMilli(), "%"+key+"%")
 }

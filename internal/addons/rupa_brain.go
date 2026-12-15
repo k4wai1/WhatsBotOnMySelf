@@ -227,7 +227,7 @@ func rupaRunSystem2(db *sql.DB, chat, jid string, lines []string) {
 		rupaInvalidateMemory(db, id)
 	}
 	for _, f := range out.Facts {
-		rupaAddMemory(db, f.JID, chat, f.Fact, f.Importance, rupaEmbed(f.Fact))
+		rupaAddMemory(db, f.JID, chat, f.Fact, f.Importance, rupaTokenBlob(f.Fact))
 	}
 	for _, a := range out.Affinity {
 		if a.JID != "" {

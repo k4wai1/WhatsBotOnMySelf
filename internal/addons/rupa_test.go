@@ -276,7 +276,11 @@ func TestRupaPerspectivaEInvalidacion(t *testing.T) {
 		t.Fatalf("perspectiva=%q", got)
 	}
 	rupaAddMemory(db, "a@s.whatsapp.net", "1205@g.us", "trabaja en banco", 7, nil)
-	rupaInvalidateSimilar(db, "trabaja en otra empresa")
+	var id int64
+	if err := db.QueryRow(`SELECT id FROM rupa_memories WHERE fact=?`, "trabaja en banco").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	rupaInvalidateMemory(db, id)
 	var invalid int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE invalid_at IS NOT NULL`).Scan(&invalid)
 	if invalid != 1 {
@@ -347,10 +351,81 @@ func TestRupaPerspectivaEnPrompt(t *testing.T) {
 func TestRupaBusquedaEmbedding(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
-	rupaAddMemory(db, "a@s.whatsapp.net", "g", "trabaja en un banco", 6, rupaEmbed("trabaja en un banco"))
+	rupaAddMemory(db, "a@s.whatsapp.net", "g", "trabaja en un banco", 6, rupaTokenBlob("trabaja en un banco"))
 	got := rupaSearchMemories(db, "banco", "a@s.whatsapp.net", 5)
 	if len(got) == 0 || !strings.Contains(got[0], "banco") {
 		t.Fatalf("memorias=%#v", got)
+	}
+}
+
+func TestRupaBusquedaRelevanciaNatural(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	jid := "584111111111@s.whatsapp.net"
+	rupaAddMemory(db, jid, "g", "Luis estudia ingeniería en sistemas", 9, nil)
+	got := rupaSearchMemories(db, "qué estudia Luis", jid, 5)
+	if len(got) == 0 || !strings.Contains(got[0], "ingeniería") {
+		t.Fatalf("memorias=%#v", got)
+	}
+}
+
+func TestRupaMarkNoInvalidaPorPalabra(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
+	jid := "584333333333@s.whatsapp.net"
+	rupaAddMemory(db, jid, "g", "trabaja en un banco", 7, nil)
+	var oldID int64
+	if err := db.QueryRow(`SELECT id FROM rupa_memories WHERE fact=?`, "trabaja en un banco").Scan(&oldID); err != nil {
+		t.Fatal(err)
+	}
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		return rupaDecision{Action: "reply", Text: "ok", Mark: "trabaja en otra empresa", Importance: 6}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, jid, "rupa", "hola")
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}})
+	var invalid int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE id=? AND invalid_at IS NOT NULL`, oldID).Scan(&invalid)
+	if invalid != 0 {
+		t.Fatal("una marca no debe invalidar recuerdos por coincidencia de palabra")
+	}
+	var added int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=? AND invalid_at IS NULL`, "trabaja en otra empresa").Scan(&added)
+	if added != 1 {
+		t.Fatalf("no guardó la nueva marca: %d", added)
+	}
+}
+
+func TestRupaEstadosEnPrompt(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
+	jid := "584444444444@s.whatsapp.net"
+	now := time.Now().UnixMilli()
+	if _, err := db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
+		jid, "RESUMEN_VIGENTE", now, now+int64(time.Hour/time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
+		jid, "RESUMEN_VENCIDO", now, now-int64(time.Hour/time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var seen string
+	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
+		seen = prompt
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, jid, "rupa", "hola")
+	chat, _ := types.ParseJID("1205@g.us")
+	line := "[12:00] Luis (@" + jid + "): hola"
+	rupaRespond(ctx, &rupaPending{Chat: chat, Sender: ctx.SenderJID(), Lines: []string{line}})
+	if !strings.Contains(seen, "ESTADOS VIGENTES") || !strings.Contains(seen, "RESUMEN_VIGENTE") {
+		t.Fatalf("prompt sin estado vigente: %q", seen)
+	}
+	if strings.Contains(seen, "RESUMEN_VENCIDO") {
+		t.Fatalf("prompt incluyó un estado vencido: %q", seen)
 	}
 }
 
