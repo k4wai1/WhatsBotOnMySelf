@@ -7,6 +7,9 @@
   "vision_image_prompt": "Describe esta imagen detalladamente.",
   "status_like_prompt": "Estado de %s: %s\n¿Te gusta? Responde SOLO JSON: {\"like\":true/false}",
   "owner_name": "mi creador",
+  "proactive_enabled": false,
+  "proactive_cooldown_minutes": 180,
+  "proactive_min_affinity": 25,
   "tuning": {
     "debounce_seconds": 5,
     "max_bubbles": 3,

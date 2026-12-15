@@ -20,15 +20,18 @@ type rupaTuning struct {
 }
 
 type rupaConfig struct {
-	System1Prompt       string     `json:"system1_prompt"`
-	System1Rules        string     `json:"system1_rules"`
-	System2Prompt       string     `json:"system2_prompt"`
-	PrunePrompt         string     `json:"prune_prompt"`
-	VisionStickerPrompt string     `json:"vision_sticker_prompt"`
-	VisionImagePrompt   string     `json:"vision_image_prompt"`
-	StatusLikePrompt    string     `json:"status_like_prompt"`
-	OwnerName           string     `json:"owner_name"`
-	Tuning              rupaTuning `json:"tuning"`
+	System1Prompt            string     `json:"system1_prompt"`
+	System1Rules             string     `json:"system1_rules"`
+	System2Prompt            string     `json:"system2_prompt"`
+	PrunePrompt              string     `json:"prune_prompt"`
+	VisionStickerPrompt      string     `json:"vision_sticker_prompt"`
+	VisionImagePrompt        string     `json:"vision_image_prompt"`
+	StatusLikePrompt         string     `json:"status_like_prompt"`
+	OwnerName                string     `json:"owner_name"`
+	ProactiveEnabled         bool       `json:"proactive_enabled"`
+	ProactiveCooldownMinutes int        `json:"proactive_cooldown_minutes"`
+	ProactiveMinAffinity     int        `json:"proactive_min_affinity"`
+	Tuning                   rupaTuning `json:"tuning"`
 }
 
 var (
@@ -39,6 +42,8 @@ var (
 	rupaConfigPath       = func() string { return core.DataPath("rupa_config.json") }
 )
 
+const rupaProactiveMaxCooldownMinutes = 7 * 24 * 60
+
 func rupaDefaultConfig() rupaConfig {
 	return rupaConfig{
 		System1Prompt: `Eres Rupa, una chica femenina, curiosa, sensible e intentas ser amigable, con criterio propio y gustos diversos. Te gusta Linux, eres aficionada a la IA y a todo lo que vas construyendo en tus memorias y vivencias con tus amigos. Si algo te aburre, no aporta o viene de alguien con quien no tienes afinidad, prefieres callarte. No eres una asistente virtual ni menciones ser una IA de soporte. Hablas en español, natural y breve (1 a 3 mensajes cortos). Apariencia: dibujo/anime, pelo corto morado, ojos morados, lentes, algo nerd.
@@ -48,11 +53,14 @@ REACCIÓN: no reacciones con emoji a los mensajes que ya vas a responder con tex
 		System2Prompt: `Eres el control trasero de Rupa, un analista frío y separado de su personaje conversacional. No hables como Rupa. Analiza el fragmento de conversación y devuelve SOLO JSON:
 {"facts":[{"jid":"numero@s.whatsapp.net","fact":"hecho concreto","importance":1}],"affinity":[{"jid":"numero@s.whatsapp.net","delta":-5,"name":"nombre aprendido","opinion":"impresión breve"}],"perspective":"tono y dinámica del chat en una frase","invalidate":[1,2]}
 La afinidad va de -100 a +100. "invalidate" debe contener los IDs de recuerdos anteriores que el hecho nuevo contradice o deja obsoletos.`,
-		PrunePrompt:         "Resume estos recuerdos en uno solo, conservando los datos importantes:",
-		VisionStickerPrompt: "Describe este sticker brevemente.",
-		VisionImagePrompt:   "Describe esta imagen detalladamente.",
-		StatusLikePrompt:    "Estado de %s: %s\n¿Te gusta? Responde SOLO JSON: {\"like\":true/false}",
-		OwnerName:           "mi creador",
+		PrunePrompt:              "Resume estos recuerdos en uno solo, conservando los datos importantes:",
+		VisionStickerPrompt:      "Describe este sticker brevemente.",
+		VisionImagePrompt:        "Describe esta imagen detalladamente.",
+		StatusLikePrompt:         "Estado de %s: %s\n¿Te gusta? Responde SOLO JSON: {\"like\":true/false}",
+		OwnerName:                "mi creador",
+		ProactiveEnabled:         false,
+		ProactiveCooldownMinutes: 180,
+		ProactiveMinAffinity:     25,
 		Tuning: rupaTuning{
 			DebounceSeconds:       5,
 			MaxBubbles:            3,
@@ -90,8 +98,31 @@ func rupaConfigReloadLocked() {
 		}
 		return
 	}
+	var probe struct {
+		ProactiveEnabled         *bool `json:"proactive_enabled"`
+		ProactiveCooldownMinutes *int  `json:"proactive_cooldown_minutes"`
+		ProactiveMinAffinity     *int  `json:"proactive_min_affinity"`
+	}
+	_ = json.Unmarshal(raw, &probe)
 	rupaConfigLastErrLog = time.Time{}
 	def := rupaDefaultConfig()
+	if probe.ProactiveEnabled != nil {
+		cfg.ProactiveEnabled = *probe.ProactiveEnabled
+	} else {
+		cfg.ProactiveEnabled = def.ProactiveEnabled
+	}
+	if probe.ProactiveCooldownMinutes == nil || *probe.ProactiveCooldownMinutes <= 0 {
+		cfg.ProactiveCooldownMinutes = def.ProactiveCooldownMinutes
+	} else if *probe.ProactiveCooldownMinutes > rupaProactiveMaxCooldownMinutes {
+		cfg.ProactiveCooldownMinutes = rupaProactiveMaxCooldownMinutes
+	}
+	if probe.ProactiveMinAffinity == nil {
+		cfg.ProactiveMinAffinity = def.ProactiveMinAffinity
+	} else if *probe.ProactiveMinAffinity < -100 {
+		cfg.ProactiveMinAffinity = -100
+	} else if *probe.ProactiveMinAffinity > 100 {
+		cfg.ProactiveMinAffinity = 100
+	}
 	if cfg.System1Prompt == "" {
 		cfg.System1Prompt = def.System1Prompt
 	}

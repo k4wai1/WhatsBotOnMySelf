@@ -75,6 +75,7 @@ func rupaInit(client *whatsmeow.Client, st *store.Store) error {
 					if _, err := rupaPrune(db, false); err != nil {
 						slogRupa("poda periódica", err)
 					}
+					rupaProactiveTick(db)
 				}
 			}()
 		}
@@ -541,85 +542,7 @@ Si necesitas memoria, estados vigentes o stickers, elige action:"tool" con tool_
 		}
 		forceReply()
 	}
-	if decision.Action == "tool" || decision.Action == "ignore" {
-		return
-	}
-	if decision.Perspective != "" {
-		rupaSetPerspective(db, p.Chat.String(), decision.Perspective)
-	}
-	if decision.Mark != "" {
-		rupaAddMemory(db, jid, p.Chat.String(), decision.Mark, decision.Importance, rupaTokenBlob(decision.Mark))
-	}
-	explicitVoice := false
-	for _, line := range p.Lines {
-		l := strings.ToLower(line)
-		if strings.Contains(l, "a ver tu voz") || strings.Contains(l, "manda audio") || strings.Contains(l, "habla") {
-			explicitVoice = true
-		}
-	}
-	wantVoice := decision.SendVoice || decision.WantVoice || decision.Voice || explicitVoice
-	if !wantVoice {
-		p := rupaGetConfig().Tuning.VoiceReplyProbability
-		if p > 0 && time.Now().UnixNano()%1000 < int64(p*1000) {
-			wantVoice = true
-		}
-	}
-	if !rupaSendAllowed(db, p, runCtx) {
-		return
-	}
-	if decision.Action == "react" && decision.React != "" {
-		_ = ctx.React(decision.React)
-		return
-	}
-	decision.React = ""
-	if decision.Sticker != "" && rupaSendAllowed(db, p, runCtx) {
-		rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
-		rupaSendSticker(ctx, db, decision.Sticker)
-	}
-	if wantVoice && rupaSendAllowed(db, p, runCtx) {
-		voiceStart := time.Now()
-		rupaPresenceAudio(rupaClient, p.Chat)
-		select {
-		case rupaTTSSem <- struct{}{}:
-			if ogg, err := rupaTTSOgg(decision.Text); err == nil && rupaSendAllowed(db, p, runCtx) {
-				if time.Since(voiceStart) < 3*time.Second {
-					time.Sleep(3*time.Second - time.Since(voiceStart))
-				}
-				_ = ctx.SendAudioWithWaveform(ogg, "audio/ogg; codecs=opus", true, uint32(len(ogg)/12000)+1, rupaWaveform(ogg))
-				<-rupaTTSSem
-				return
-			}
-			<-rupaTTSSem
-		default:
-		}
-	}
-	bubbles := decision.Bubbles
-	if len(bubbles) == 0 && strings.TrimSpace(decision.Text) != "" {
-		bubbles = []string{decision.Text}
-	}
-	if max := rupaGetConfig().Tuning.MaxBubbles; len(bubbles) > max {
-		bubbles = bubbles[:max]
-	}
-	if len(bubbles) > 0 {
-		rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
-	}
-	for i, b := range bubbles {
-		if !rupaSendAllowed(db, p, runCtx) {
-			return
-		}
-		if i > 0 {
-			time.Sleep(rupaBubbleDelay)
-		}
-		_ = ctx.SendText(strings.TrimSpace(b))
-	}
-	if !rupaSendAllowed(db, p, runCtx) {
-		return
-	}
-	rupaBumpInteractions(db, jid, name)
-	go func() {
-		defer func() { _ = recover() }()
-		rupaRunSystem2(db, p.Chat.String(), jid, p.Lines)
-	}()
+	rupaDeliver(ctx, db, p, decision, runCtx, start)
 }
 
 func rupaGroupInfo(ctx *core.Context) *types.GroupInfo {
