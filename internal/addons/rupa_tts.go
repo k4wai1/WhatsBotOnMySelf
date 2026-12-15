@@ -89,7 +89,7 @@ func rupaTTSOgg(text string) ([]byte, error) {
 	if err := os.WriteFile(in, raw, 0o600); err != nil {
 		return nil, err
 	}
-	if err := ftConvert(context.Background(), "-i", in, "-c:a", "libopus", "-ac", "1", "-b:a", "64k", out); err != nil {
+	if err := ftConvert(context.Background(), "-i", in, "-c:a", "libopus", "-ac", "1", "-ar", "48000", "-b:a", "64k", "-application", "voip", out); err != nil {
 		return nil, err
 	}
 	return os.ReadFile(out)

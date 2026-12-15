@@ -1,6 +1,7 @@
 package addons
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -46,11 +47,12 @@ func rupaCtx(c *rupaCapture, jid, cmd string, args ...string) *core.Context {
 func rupaSetup(t *testing.T) (*sql.DB, func()) {
 	dir := t.TempDir()
 	core.SetRoot(dir)
-	prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay := rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay
+	prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay, prevHumanMin, prevHumanMax := rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay, rupaHumanMin, rupaHumanMax
 	rupaDBPath = func() string { return filepath.Join(dir, "rupa.db") }
 	rupaStickersDir = func() string { return filepath.Join(dir, "stickers") }
 	rupaClient, rupaStoreDB = nil, nil
 	rupaBubbleDelay = 0
+	rupaHumanMin, rupaHumanMax = 0, 0
 	db, err := rupaOpenDB()
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +60,7 @@ func rupaSetup(t *testing.T) (*sql.DB, func()) {
 	rupaStoreDB = db
 	return db, func() {
 		_ = db.Close()
-		rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay = prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay
+		rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay, rupaHumanMin, rupaHumanMax = prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay, prevHumanMin, prevHumanMax
 	}
 }
 
@@ -167,8 +169,9 @@ func TestRupaSilencio(t *testing.T) {
 }
 
 func TestRupaRespondeBurbujas(t *testing.T) {
-	_, cleanup := rupaSetup(t)
+	db, cleanup := rupaSetup(t)
 	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
 	rupaDecide = func(string) (rupaDecision, error) {
 		return rupaDecision{Action: "reply", Bubbles: []string{"hola", "qué tal"}}, nil
 	}
@@ -353,16 +356,17 @@ func TestRupaNoOwnerPrivados(t *testing.T) {
 }
 
 func TestRupaReaccionYTopeBurbujas(t *testing.T) {
-	_, cleanup := rupaSetup(t)
+	db, cleanup := rupaSetup(t)
 	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
 	rupaDecide = func(string) (rupaDecision, error) {
 		return rupaDecision{Action: "reply", React: "❤️", Bubbles: []string{"1", "2", "3", "4"}}, nil
 	}
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
 	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}})
-	if len(c.reactions) != 1 || c.reactions[0] != "❤️" {
-		t.Fatalf("reacciones=%#v", c.reactions)
+	if len(c.reactions) != 0 {
+		t.Fatalf("no debía reaccionar si responde: %#v", c.reactions)
 	}
 	if len(c.texts) != 3 {
 		t.Fatalf("burbujas=%#v", c.texts)
@@ -440,6 +444,7 @@ func TestRupaDebounceRafaga(t *testing.T) {
 func TestRupaHerramientaBuscar(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
 	rupaAddMemory(db, "584333333333@s.whatsapp.net", "g", "le gusta el café", 6, nil)
 	calls := 0
 	rupaDecide = func(prompt string) (rupaDecision, error) {
@@ -514,4 +519,64 @@ func TestRupaSemáforoTTS(t *testing.T) {
 	default:
 	}
 	<-rupaTTSSem
+}
+
+func TestRupaUnwrapEdited(t *testing.T) {
+	inner := &waE2E.Message{Conversation: proto.String("hola")}
+	msg := &waE2E.Message{EditedMessage: &waE2E.FutureProofMessage{Message: inner}}
+	if got := rupaUnwrapMessage(msg); got != inner {
+		t.Fatal("no desenvolvió EditedMessage")
+	}
+}
+
+func TestRupaHistorialFormato(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	jid, _ := types.ParseJID("584777777777@s.whatsapp.net")
+	chat, _ := types.ParseJID("1205@g.us")
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: jid}, ID: "M1", Timestamp: time.Date(2026, 12, 14, 13, 5, 0, 0, time.UTC)},
+		Message: &waE2E.Message{Conversation: proto.String("hola")},
+	}
+	ctx := &core.Context{Message: msg}
+	line, _ := rupaBuildLine(ctx, msg, func(*waE2E.Message) ([]byte, error) { return nil, nil })
+	if !strings.Contains(line, "[13:05]") || !strings.Contains(line, "@584777777777@s.whatsapp.net") || !strings.HasSuffix(line, "hola") {
+		t.Fatalf("línea=%q", line)
+	}
+	if e, ok := rupaFindStanza("1205@g.us", "M1"); !ok || e.Kind != "TEXTO" {
+		t.Fatalf("cache=%+v ok=%v", e, ok)
+	}
+}
+
+func TestRupaOffCancelaEnVuelo(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+	chat := "58412345678@s.whatsapp.net"
+	_ = rupaSetSetting(db, "dms", true)
+	runCtx, release := rupaRegisterRun(chat)
+	defer release()
+	_ = (Rupa{}).Handle(rupaCtx(&rupaCapture{}, chat, "rupa", "off", "dms"))
+	if runCtx.Err() == nil {
+		t.Fatal("off dms no canceló la corrida")
+	}
+}
+
+type rupaPresenceStub struct{ audio bool }
+
+func (s *rupaPresenceStub) SendPresence(context.Context, types.Presence) error { return nil }
+func (s *rupaPresenceStub) SendChatPresence(_ context.Context, _ types.JID, _ types.ChatPresence, media types.ChatPresenceMedia) error {
+	if media == types.ChatPresenceMediaAudio {
+		s.audio = true
+	}
+	return nil
+}
+
+func TestRupaPresenceAudio(t *testing.T) {
+	jid, _ := types.ParseJID("1205@g.us")
+	s := &rupaPresenceStub{}
+	rupaPresenceAudio(s, jid)
+	if !s.audio {
+		t.Fatal("no envió ChatPresenceMediaAudio")
+	}
 }

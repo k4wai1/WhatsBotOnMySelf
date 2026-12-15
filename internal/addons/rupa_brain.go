@@ -2,7 +2,9 @@ package addons
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -13,7 +15,11 @@ import (
 	"whatsbot-go/internal/store"
 )
 
-const rupaIdentity = `Eres Rupa, una chica curiosa y amable con criterio propio. Te gusta Linux, la IA y aprender de tus amigos. No eres una asistente virtual ni menciones ser una IA de soporte. Hablas en español, natural y breve (1 a 3 mensajes cortos). Puedes callarte si el tema no te interesa o no hay confianza. Apariencia: dibujo/anime, pelo corto morado, ojos morados, lentes, algo nerd.`
+const rupaIdentity = `Eres Rupa, una chica femenina, curiosa, sensible e intentas ser amigable, con criterio propio y gustos diversos. Te gusta Linux, eres aficionada a la IA y a todo lo que vas construyendo en tus memorias y vivencias con tus amigos. Si algo te aburre, no aporta o viene de alguien con quien no tienes afinidad, prefieres callarte. No eres una asistente virtual ni menciones ser una IA de soporte. Hablas en español, natural y breve (1 a 3 mensajes cortos). Apariencia: dibujo/anime, pelo corto morado, ojos morados, lentes, algo nerd.
+
+CAPACIDADES REALES (no las niegues): SÍ puedes ver y describir imágenes y stickers porque te llegan descritos. SÍ puedes escuchar notas de voz y videos con audio porque te llegan transcritos. SÍ puedes enviar notas de voz (usa send_voice:true) y SÍ puedes enviar y robar stickers. Prohíbete decir "no puedo escuchar audios" o "aún no tengo voz".
+
+REACCIÓN: no reacciones con emoji a los mensajes que ya vas a responder con texto, sticker o voz (solo en menos del 15% de los casos). Usa action:"react" con react:"emoji" principalmente cuando decidas quedarte callada.`
 
 var (
 	rupaOwnerName = func() string {
@@ -41,6 +47,8 @@ type rupaDecision struct {
 	React       string   `json:"react"`
 	Sticker     string   `json:"sticker"`
 	Voice       bool     `json:"voice"`
+	SendVoice   bool     `json:"send_voice"`
+	WantVoice   bool     `json:"want_voice"`
 	Mark        string   `json:"mark"`
 	Importance  int      `json:"importance"`
 	Search      string   `json:"search"`
@@ -72,6 +80,17 @@ func rupaSummarizeMemories(facts []string) (string, error) {
 }
 
 func rupaOwnerJIDs() []string { return wagoOwnerNumbers() }
+
+func rupaOwnerPrompt() string {
+	parts := []string{}
+	for _, n := range rupaOwnerJIDs() {
+		parts = append(parts, n+"@s.whatsapp.net")
+	}
+	if len(parts) == 0 {
+		return "(sin dueño configurado) " + rupaOwnerName()
+	}
+	return strings.Join(parts, ", ") + " (" + rupaOwnerName() + ")"
+}
 
 func rupaIsOwner(ctx *core.Context) bool {
 	if ctx == nil || ctx.Message == nil {
@@ -149,4 +168,108 @@ func rupaPresence(client interface {
 		state = types.ChatPresenceComposing
 	}
 	_ = client.SendChatPresence(ctx, jid, state, "")
+}
+
+func rupaPresenceAudio(client interface {
+	SendPresence(context.Context, types.Presence) error
+	SendChatPresence(context.Context, types.JID, types.ChatPresence, types.ChatPresenceMedia) error
+}, jid types.JID) {
+	if client == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = client.SendPresence(ctx, types.PresenceAvailable)
+	_ = client.SendChatPresence(ctx, jid, types.ChatPresenceComposing, types.ChatPresenceMediaAudio)
+}
+
+func rupaHumanDelay(done time.Time, min, max time.Duration) {
+	if max <= min {
+		return
+	}
+	if done.IsZero() {
+		done = time.Now()
+	}
+	target := min + time.Duration(time.Now().UnixNano()%int64(max-min))
+	wait := target - time.Since(done)
+	if wait > 0 {
+		time.Sleep(wait)
+	}
+}
+
+const rupaS2System = `Eres el control trasero de Rupa, un analista frío y separado de su personaje conversacional. No hables como Rupa. Analiza el fragmento de conversación y devuelve SOLO JSON:
+{"facts":[{"jid":"numero@s.whatsapp.net","fact":"hecho concreto","importance":1}],"affinity":[{"jid":"numero@s.whatsapp.net","delta":-5,"name":"nombre aprendido","opinion":"impresión breve"}],"perspective":"tono y dinámica del chat en una frase","invalidate":[1,2]}
+"invalidate" debe contener los IDs de recuerdos anteriores que el hecho nuevo contradice o deja obsoletos.`
+
+func rupaRunSystem2(db *sql.DB, chat, jid string, lines []string) {
+	if !llmAvailable() || len(lines) == 0 {
+		return
+	}
+	active := rupaActiveMemories(db, jid, 10)
+	prompt := fmt.Sprintf("CHAT %s\nMENSAJES:\n- %s\nRECUERDOS ACTIVOS (id: texto):\n%s",
+		chat, strings.Join(lines, "\n- "), active)
+	raw, err := llmChat(context.Background(), llmRequest{
+		Messages: []any{
+			map[string]any{"role": "system", "content": rupaS2System},
+			map[string]any{"role": "user", "content": prompt},
+		},
+		Timeout: 90 * time.Second,
+	})
+	if err != nil {
+		return
+	}
+	var out struct {
+		Facts []struct {
+			JID        string `json:"jid"`
+			Fact       string `json:"fact"`
+			Importance int    `json:"importance"`
+		} `json:"facts"`
+		Affinity []struct {
+			JID     string `json:"jid"`
+			Delta   int    `json:"delta"`
+			Name    string `json:"name"`
+			Opinion string `json:"opinion"`
+		} `json:"affinity"`
+		Perspective string  `json:"perspective"`
+		Invalidate  []int64 `json:"invalidate"`
+	}
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "```json", ""), "```", ""))
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return
+	}
+	for _, id := range out.Invalidate {
+		rupaInvalidateMemory(db, id)
+	}
+	for _, f := range out.Facts {
+		rupaAddMemory(db, f.JID, chat, f.Fact, f.Importance, rupaEmbed(f.Fact))
+	}
+	for _, a := range out.Affinity {
+		if a.JID != "" {
+			rupaTouchUser(db, a.JID, a.Name, a.Delta)
+			if a.Opinion != "" {
+				_, _ = db.Exec(`UPDATE rupa_users SET opinion=? WHERE jid=?`, a.Opinion, a.JID)
+			}
+		}
+	}
+	if out.Perspective != "" {
+		rupaSetPerspective(db, chat, out.Perspective)
+	}
+}
+
+func rupaActiveMemories(db *sql.DB, jid string, limit int) string {
+	rows, err := db.Query(`SELECT id,fact FROM rupa_memories WHERE invalid_at IS NULL AND (?='' OR user_jid=?)
+		ORDER BY importance DESC, id DESC LIMIT ?`, jid, jid, limit)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id int64
+		var fact string
+		if rows.Scan(&id, &fact) == nil {
+			out = append(out, fmt.Sprintf("%d: %s", id, fact))
+		}
+	}
+	return strings.Join(out, "\n")
 }

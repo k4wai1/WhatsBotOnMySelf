@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -46,6 +47,9 @@ var (
 	rupaStoreDB   *sql.DB
 	rupaHeartbeat = 15 * time.Minute
 	rupaDebounce  = 5 * time.Second
+	rupaRuns      = map[string]context.CancelFunc{}
+	rupaRunIDs    = map[string]uint64{}
+	rupaRunSeq    uint64
 )
 
 func rupaInit(client *whatsmeow.Client, st *store.Store) error {
@@ -131,18 +135,27 @@ func (Rupa) Handle(ctx *core.Context) error {
 				return ctx.React("⛔")
 			}
 			_ = rupaSetSetting(db, "dms", enabled)
+			if !enabled {
+				rupaCancelChat(ctx.ChatJID().String())
+			}
 			return ctx.SendText("✅ DMs de Rupa " + rupaOnOff(enabled) + ".")
 		case "status":
 			if !rupaIsOwner(ctx) {
 				return ctx.React("⛔")
 			}
 			_ = rupaSetSetting(db, "status", enabled)
+			if !enabled {
+				rupaCancelChat(ctx.ChatJID().String())
+			}
 			return ctx.SendText("✅ Observer de estados " + rupaOnOff(enabled) + ".")
 		default:
 			if !isGroup || !(rupaIsOwner(ctx) || wagoSenderIsAdminOrOwner(ctx, rupaGroupInfo(ctx))) {
 				return ctx.React("⛔")
 			}
 			_ = rupaSetChat(db, ctx.ChatJID().String(), enabled)
+			if !enabled {
+				rupaCancelChat(ctx.ChatJID().String())
+			}
 			return ctx.SendText("✅ Rupa " + rupaOnOff(enabled) + " en este grupo.")
 		}
 	case "me":
@@ -287,44 +300,64 @@ func rupaObserve(evt any) {
 	} else {
 		enabled = rupaSetting(db, "dms", false)
 	}
-	text := strings.TrimSpace(core.ExtractText(msg.Message))
+	plain := rupaUnwrapMessage(msg.Message)
+	if plain == nil {
+		return
+	}
+	text := strings.TrimSpace(core.ExtractText(plain))
 	mentioned := false
 	if rupaClient != nil && rupaClient.Store.ID != nil {
 		mentioned = strings.Contains(text, "@"+rupaClient.Store.ID.User)
+	}
+	if ci := plain.GetExtendedTextMessage().GetContextInfo(); ci != nil && ci.GetQuotedMessage() != nil {
+		q := rupaUnwrapMessage(ci.GetQuotedMessage())
+		if rupaClient != nil && rupaClient.Store.ID != nil {
+			botUser := rupaClient.Store.ID.User
+			if ci.GetParticipant() != "" && strings.Contains(ci.GetParticipant(), botUser) {
+				mentioned = true
+			}
+			if q != nil && strings.Contains(core.ExtractText(q), "@"+botUser) {
+				mentioned = true
+			}
+		}
 	}
 	if !enabled && !mentioned {
 		return
 	}
 
 	ctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
-	line := text
-	if line == "" {
-		switch {
-		case msg.Message.GetImageMessage() != nil:
-			line = "[imagen] " + rupaMediaHint(ctx, "image")
-		case msg.Message.GetStickerMessage() != nil:
-			line = "[sticker] " + rupaMediaHint(ctx, "sticker")
-			if enabled {
-				go func() {
-					defer func() { _ = recover() }()
-					rupaMaybeSteal(ctx, db, msg)
-				}()
-			}
-		case msg.Message.GetAudioMessage() != nil:
-			line = "[audio] " + rupaMediaHint(ctx, "audio")
-		case msg.Message.GetVideoMessage() != nil:
-			line = "[video]"
-		default:
-			return
-		}
+	download := func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSub(ctx, m) }
+	line, stickerBytes := rupaBuildLine(ctx, msg, download)
+	if strings.TrimSpace(line) == "" {
+		return
+	}
+	if stickerBytes != nil && enabled {
+		rupaCacheStickerCandidate(msg.Info.Chat.String(), stickerBytes)
 	}
 	rupaEnqueue(ctx, line, mentioned)
+
 }
 
 func wagoIsGroupJID(j types.JID) bool { return strings.HasSuffix(j.String(), "@g.us") }
 
 func rupaObserveStatus(db *sql.DB, msg *events.Message) {
-	summary := strings.TrimSpace(core.ExtractText(msg.Message))
+	plain := rupaUnwrapMessage(msg.Message)
+	if plain == nil {
+		return
+	}
+	cctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
+	dl := func(m *waE2E.Message) []byte { b, _ := rupaDownloadSub(cctx, m); return b }
+	summary := strings.TrimSpace(core.ExtractText(plain))
+	switch {
+	case plain.GetImageMessage() != nil:
+		summary = "[IMAGEN]: " + rupaVisionDescribe(dl(plain), "Describe este estado brevemente.")
+	case plain.GetStickerMessage() != nil:
+		summary = "[STICKER]: " + rupaVisionDescribe(dl(plain), "Describe este sticker brevemente.")
+	case plain.GetAudioMessage() != nil:
+		summary = "[AUDIO]: " + rupaTranscribe(dl(plain))
+	case plain.GetVideoMessage() != nil:
+		summary = rupaDescribeVideo(cctx, plain, func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSub(cctx, m) })
+	}
 	if summary == "" {
 		summary = "[estado multimedia]"
 	}
@@ -338,10 +371,10 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	if !liked || rupaClient == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	sendCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	reaction := rupaClient.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "❤️")
-	_, _ = rupaClient.SendMessage(ctx, msg.Info.Chat, reaction)
+	_, _ = rupaClient.SendMessage(sendCtx, msg.Info.Chat, reaction)
 }
 
 var (
@@ -350,6 +383,8 @@ var (
 		return rupaParseDecision(raw), err
 	}
 	rupaBubbleDelay = 900 * time.Millisecond
+	rupaHumanMin    = 2500 * time.Millisecond
+	rupaHumanMax    = 7000 * time.Millisecond
 	rupaTTSSem      = make(chan struct{}, 1)
 )
 
@@ -358,8 +393,11 @@ func rupaRespond(ctx *core.Context, p *rupaPending) {
 	if db == nil || len(p.Lines) == 0 {
 		return
 	}
-	rupaPresence(rupaClient, p.Chat, true)
+	runCtx, release := rupaRegisterRun(p.Chat.String())
+	defer release()
 	defer rupaPresence(rupaClient, p.Chat, false)
+	start := time.Now()
+	rupaPresence(rupaClient, p.Chat, true)
 
 	jid, number := rupaRealJID(ctx, rupaCurrentStore())
 	name, opinion, affinity, interactions := rupaUser(db, jid)
@@ -369,7 +407,7 @@ func rupaRespond(ctx *core.Context, p *rupaPending) {
 	memories := rupaSearchMemories(db, strings.Join(p.Lines, " "), jid, 5)
 	stickers := rupaStickerCatalog(db)
 	perspective := rupaPerspective(db, p.Chat.String())
-	owner := strings.Join(rupaOwnerJIDs(), ",")
+	owner := rupaOwnerPrompt()
 	prompt := fmt.Sprintf(`CHAT: %s
 PERSPECTIVA DE RUPA SOBRE ESTE CHAT: %s
 USUARIO: %s (jid real: %s, nombre: %s, afinidad: %d, interacciones: %d, opinión: %s)
@@ -380,7 +418,7 @@ MENSAJES RECIENTES:
 - %s
 
 Decide si respondes. Devuelve SOLO JSON con:
-{"action":"reply|ignore","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
+{"action":"reply|ignore","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","send_voice":false,"want_voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
 Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hablas, sé natural, breve y en personaje; no menciones SQLite ni que eres IA.`,
 		p.Chat.String(), perspective, jid, jid, name, affinity, interactions, opinion, owner, rupaOwnerName(),
 		strings.Join(memories, " | "), strings.Join(stickers, " | "), strings.Join(p.Lines, "\n- "))
@@ -417,16 +455,35 @@ Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hab
 		rupaInvalidateSimilar(db, decision.Mark)
 		rupaAddMemory(db, jid, p.Chat.String(), decision.Mark, decision.Importance, rupaEmbed(decision.Mark))
 	}
-	if decision.React != "" {
-		_ = ctx.React(decision.React)
+	explicitVoice := false
+	for _, line := range p.Lines {
+		l := strings.ToLower(line)
+		if strings.Contains(l, "a ver tu voz") || strings.Contains(l, "manda audio") || strings.Contains(l, "habla") {
+			explicitVoice = true
+		}
 	}
-	if decision.Sticker != "" {
+	wantVoice := decision.SendVoice || decision.WantVoice || decision.Voice || explicitVoice
+	if !rupaSendAllowed(db, p, runCtx) {
+		return
+	}
+	if decision.Action == "react" && decision.React != "" {
+		_ = ctx.React(decision.React)
+		return
+	}
+	decision.React = ""
+	if decision.Sticker != "" && rupaSendAllowed(db, p, runCtx) {
+		rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
 		rupaSendSticker(ctx, db, decision.Sticker)
 	}
-	if decision.Voice {
+	if wantVoice && rupaSendAllowed(db, p, runCtx) {
+		voiceStart := time.Now()
+		rupaPresenceAudio(rupaClient, p.Chat)
 		select {
 		case rupaTTSSem <- struct{}{}:
-			if ogg, err := rupaTTSOgg(decision.Text); err == nil {
+			if ogg, err := rupaTTSOgg(decision.Text); err == nil && rupaSendAllowed(db, p, runCtx) {
+				if time.Since(voiceStart) < 3*time.Second {
+					time.Sleep(3*time.Second - time.Since(voiceStart))
+				}
 				_ = ctx.SendAudio(ogg, "audio/ogg; codecs=opus", true, uint32(len(ogg)/12000)+1)
 				<-rupaTTSSem
 				return
@@ -442,13 +499,26 @@ Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hab
 	if len(bubbles) > 3 {
 		bubbles = bubbles[:3]
 	}
+	if len(bubbles) > 0 {
+		rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
+	}
 	for i, b := range bubbles {
+		if !rupaSendAllowed(db, p, runCtx) {
+			return
+		}
 		if i > 0 {
 			time.Sleep(rupaBubbleDelay)
 		}
 		_ = ctx.SendText(strings.TrimSpace(b))
 	}
+	if !rupaSendAllowed(db, p, runCtx) {
+		return
+	}
 	rupaTouchUser(db, jid, name, 1)
+	go func() {
+		defer func() { _ = recover() }()
+		rupaRunSystem2(db, p.Chat.String(), jid, p.Lines)
+	}()
 }
 
 func rupaMediaHint(ctx *core.Context, kind string) string {
@@ -475,4 +545,61 @@ func rupaMediaHint(ctx *core.Context, kind string) string {
 func rupaGroupInfo(ctx *core.Context) *types.GroupInfo {
 	info, _ := wagoGroupInfo(ctx)
 	return info
+}
+
+func rupaCancelChat(chat string) {
+	rupaMu.Lock()
+	cancel := rupaRuns[chat]
+	delete(rupaRuns, chat)
+	delete(rupaRunIDs, chat)
+	rupaMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	key := chat + "|"
+	rupaMu.Lock()
+	for k, p := range rupaPendingM {
+		if strings.HasPrefix(k, key) {
+			if p.Timer != nil {
+				p.Timer.Stop()
+			}
+			delete(rupaPendingM, k)
+		}
+	}
+	rupaMu.Unlock()
+}
+
+func rupaRegisterRun(chat string) (context.Context, func()) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	rupaMu.Lock()
+	if old := rupaRuns[chat]; old != nil {
+		old()
+	}
+	rupaRunSeq++
+	id := rupaRunSeq
+	rupaRuns[chat] = cancel
+	rupaRunIDs[chat] = id
+	rupaMu.Unlock()
+	return runCtx, func() {
+		rupaMu.Lock()
+		if rupaRunIDs[chat] == id {
+			delete(rupaRuns, chat)
+			delete(rupaRunIDs, chat)
+		}
+		rupaMu.Unlock()
+		cancel()
+	}
+}
+
+func rupaSendAllowed(db *sql.DB, p *rupaPending, runCtx context.Context) bool {
+	if runCtx.Err() != nil {
+		return false
+	}
+	if p.Forced {
+		return true
+	}
+	if wagoIsGroupJID(p.Chat) {
+		return rupaChatEnabled(db, p.Chat.String())
+	}
+	return rupaSetting(db, "dms", false)
 }

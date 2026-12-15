@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow/types/events"
@@ -68,7 +69,11 @@ func rupaMaybeSteal(ctx *core.Context, db *sql.DB, msg *events.Message) {
 	if count >= rupaMaxStickers {
 		rupaEvictStickers(db, rupaStickersDir(), 0)
 	}
-	data, err := ctx.Client.Download(context.Background(), msg.Message.GetStickerMessage())
+	data := rupaTakeStickerCandidate(msg.Info.Chat.String())
+	var err error
+	if len(data) == 0 {
+		data, err = ctx.Client.Download(context.Background(), msg.Message.GetStickerMessage())
+	}
 	if err != nil || len(data) == 0 {
 		return
 	}
@@ -89,4 +94,23 @@ func rupaMaybeSteal(ctx *core.Context, db *sql.DB, msg *events.Message) {
 	}
 	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,0,?)`, path, desc, time.Now().UnixMilli())
 	_, _ = rupaPrune(db, false)
+}
+
+var (
+	rupaStickerCandMu sync.Mutex
+	rupaStickerCands  = map[string][]byte{}
+)
+
+func rupaCacheStickerCandidate(chat string, data []byte) {
+	rupaStickerCandMu.Lock()
+	rupaStickerCands[chat] = append([]byte(nil), data...)
+	rupaStickerCandMu.Unlock()
+}
+
+func rupaTakeStickerCandidate(chat string) []byte {
+	rupaStickerCandMu.Lock()
+	defer rupaStickerCandMu.Unlock()
+	data := rupaStickerCands[chat]
+	delete(rupaStickerCands, chat)
+	return data
 }
