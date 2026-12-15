@@ -1,0 +1,168 @@
+package addons
+
+import (
+	"encoding/json"
+	"log/slog"
+	"os"
+	"sync"
+	"time"
+
+	"whatsbot-go/internal/core"
+)
+
+type rupaTuning struct {
+	DebounceSeconds       float64 `json:"debounce_seconds"`
+	MaxBubbles            int     `json:"max_bubbles"`
+	MaxStickers           int     `json:"max_stickers"`
+	SoftLimitMB           int     `json:"soft_limit_mb"`
+	HardLimitMB           int     `json:"hard_limit_mb"`
+	VoiceReplyProbability float64 `json:"voice_reply_probability"`
+}
+
+type rupaConfig struct {
+	System1Prompt       string     `json:"system1_prompt"`
+	System1Rules        string     `json:"system1_rules"`
+	System2Prompt       string     `json:"system2_prompt"`
+	PrunePrompt         string     `json:"prune_prompt"`
+	VisionStickerPrompt string     `json:"vision_sticker_prompt"`
+	VisionImagePrompt   string     `json:"vision_image_prompt"`
+	StatusLikePrompt    string     `json:"status_like_prompt"`
+	OwnerName           string     `json:"owner_name"`
+	Tuning              rupaTuning `json:"tuning"`
+}
+
+var (
+	rupaConfigMu   sync.Mutex
+	rupaConfigData rupaConfig
+	rupaConfigMod  time.Time
+	rupaConfigPath = func() string { return core.DataPath("rupa_config.json") }
+)
+
+func rupaDefaultConfig() rupaConfig {
+	return rupaConfig{
+		System1Prompt: `Eres Rupa, una chica femenina, curiosa, sensible e intentas ser amigable, con criterio propio y gustos diversos. Te gusta Linux, eres aficionada a la IA y a todo lo que vas construyendo en tus memorias y vivencias con tus amigos. Si algo te aburre, no aporta o viene de alguien con quien no tienes afinidad, prefieres callarte. No eres una asistente virtual ni menciones ser una IA de soporte. Hablas en español, natural y breve (1 a 3 mensajes cortos). Apariencia: dibujo/anime, pelo corto morado, ojos morados, lentes, algo nerd.
+CAPACIDADES REALES (no las niegues): SÍ puedes ver y describir imágenes y stickers porque te llegan descritos como [IMAGEN ADJUNTA] o [STICKER]. SÍ puedes escuchar notas de voz y videos con audio porque te llegan transcritos como [NOTA DE VOZ] o [AUDIO NO TRANSCRITO]. SÍ puedes enviar notas de voz (send_voice:true) y SÍ puedes enviar y robar stickers. Prohíbete decir "no puedo escuchar audios" o "aún no tengo voz".
+REACCIÓN: no reacciones con emoji a los mensajes que ya vas a responder con texto, sticker o voz (solo en menos del 15% de los casos). Usa action:"react" con react:"emoji" principalmente cuando decidas quedarte callada.`,
+		System1Rules: "Regla: si no hay afinidad/cercanía o el tema no aporta, action=\"ignore\". Si hablas, sé natural, breve y en personaje; no menciones SQLite ni que eres IA.",
+		System2Prompt: `Eres el control trasero de Rupa, un analista frío y separado de su personaje conversacional. No hables como Rupa. Analiza el fragmento de conversación y devuelve SOLO JSON:
+{"facts":[{"jid":"numero@s.whatsapp.net","fact":"hecho concreto","importance":1}],"affinity":[{"jid":"numero@s.whatsapp.net","delta":-5,"name":"nombre aprendido","opinion":"impresión breve"}],"perspective":"tono y dinámica del chat en una frase","invalidate":[1,2]}
+La afinidad va de -100 a +100. "invalidate" debe contener los IDs de recuerdos anteriores que el hecho nuevo contradice o deja obsoletos.`,
+		PrunePrompt:         "Resume estos recuerdos en uno solo, conservando los datos importantes:",
+		VisionStickerPrompt: "Describe este sticker brevemente.",
+		VisionImagePrompt:   "Describe esta imagen detalladamente.",
+		StatusLikePrompt:    "Estado de %s: %s\n¿Te gusta? Responde SOLO JSON: {\"like\":true/false}",
+		OwnerName:           "mi creador",
+		Tuning: rupaTuning{
+			DebounceSeconds:       5,
+			MaxBubbles:            3,
+			MaxStickers:           60,
+			SoftLimitMB:           90,
+			HardLimitMB:           100,
+			VoiceReplyProbability: 0.15,
+		},
+	}
+}
+
+func rupaConfigReloadLocked() {
+	path := rupaConfigPath()
+	info, err := os.Stat(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			slog.Error("[rupa] no se pudo stat rupa_config.json", "error", err)
+		}
+		return
+	}
+	if !rupaConfigMod.IsZero() && info.ModTime().Equal(rupaConfigMod) {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		slog.Error("[rupa] no se pudo leer rupa_config.json", "error", err)
+		return
+	}
+	var cfg rupaConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		slog.Error("[rupa] rupa_config.json inválido, se conserva la anterior", "error", err)
+		return
+	}
+	def := rupaDefaultConfig()
+	if cfg.System1Prompt == "" {
+		cfg.System1Prompt = def.System1Prompt
+	}
+	if cfg.System1Rules == "" {
+		cfg.System1Rules = def.System1Rules
+	}
+	if cfg.System2Prompt == "" {
+		cfg.System2Prompt = def.System2Prompt
+	}
+	if cfg.PrunePrompt == "" {
+		cfg.PrunePrompt = def.PrunePrompt
+	}
+	if cfg.VisionStickerPrompt == "" {
+		cfg.VisionStickerPrompt = def.VisionStickerPrompt
+	}
+	if cfg.VisionImagePrompt == "" {
+		cfg.VisionImagePrompt = def.VisionImagePrompt
+	}
+	if cfg.StatusLikePrompt == "" {
+		cfg.StatusLikePrompt = def.StatusLikePrompt
+	}
+	if cfg.OwnerName == "" {
+		cfg.OwnerName = def.OwnerName
+	}
+	t := &cfg.Tuning
+	if t.DebounceSeconds <= 0 {
+		t.DebounceSeconds = def.Tuning.DebounceSeconds
+	}
+	if t.MaxBubbles <= 0 {
+		t.MaxBubbles = def.Tuning.MaxBubbles
+	}
+	if t.MaxStickers <= 0 {
+		t.MaxStickers = def.Tuning.MaxStickers
+	}
+	if t.SoftLimitMB <= 0 {
+		t.SoftLimitMB = def.Tuning.SoftLimitMB
+	}
+	if t.HardLimitMB <= 0 {
+		t.HardLimitMB = def.Tuning.HardLimitMB
+	}
+	if t.VoiceReplyProbability < 0 {
+		t.VoiceReplyProbability = def.Tuning.VoiceReplyProbability
+	}
+	rupaConfigData = cfg
+	rupaConfigMod = info.ModTime()
+	rupaHardCap = int64(cfg.Tuning.HardLimitMB) * 1024 * 1024
+	rupaPruneStart = int64(cfg.Tuning.SoftLimitMB) * 1024 * 1024
+	rupaPruneStop = int64(cfg.Tuning.SoftLimitMB*85/100) * 1024 * 1024
+	if rupaPruneStop <= 0 {
+		rupaPruneStop = int64(rupaPruneStopMB * 1024 * 1024)
+	}
+	rupaMaxStickers = cfg.Tuning.MaxStickers
+}
+
+func rupaGetConfig() rupaConfig {
+	rupaConfigMu.Lock()
+	defer rupaConfigMu.Unlock()
+	if rupaConfigData.System1Prompt == "" {
+		rupaConfigData = rupaDefaultConfig()
+	}
+	rupaConfigReloadLocked()
+	return rupaConfigData
+}
+
+func rupaEnsureConfig() {
+	path := rupaConfigPath()
+	if _, err := os.Stat(path); err == nil {
+		rupaGetConfig()
+		return
+	}
+	if err := core.WriteJSON(path, rupaDefaultConfig()); err != nil {
+		slog.Error("[rupa] no se pudo crear rupa_config.json", "error", err)
+		return
+	}
+	rupaConfigMu.Lock()
+	rupaConfigData = rupaDefaultConfig()
+	rupaConfigMod = time.Time{}
+	rupaConfigMu.Unlock()
+	rupaGetConfig()
+}

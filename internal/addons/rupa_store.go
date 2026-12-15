@@ -20,7 +20,6 @@ const (
 	rupaHardCapMB    = 100
 	rupaPruneStartMB = 90
 	rupaPruneStopMB  = 85
-	rupaMaxStickers  = 60
 	rupaStateTTL     = 48 * time.Hour
 )
 
@@ -28,6 +27,7 @@ var (
 	rupaHardCap     = int64(rupaHardCapMB * 1024 * 1024)
 	rupaPruneStart  = int64(rupaPruneStartMB * 1024 * 1024)
 	rupaPruneStop   = int64(rupaPruneStopMB * 1024 * 1024)
+	rupaMaxStickers = 60
 	rupaDBPath      = func() string { return core.DataPath("rupa.db") }
 	rupaStickersDir = func() string { return core.DataPath("assets", "stickers_rupa") }
 	rupaOpenDB      = openRupaDB

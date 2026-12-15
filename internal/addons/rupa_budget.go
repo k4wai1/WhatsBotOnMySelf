@@ -92,7 +92,7 @@ func rupaPrune(db *sql.DB, force bool) (int64, error) {
 	_, _ = db.Exec(`VACUUM`)
 	dbBytes, stickerBytes, total = rupaUsage(db)
 	if total > rupaHardCap {
-		return total, fmt.Errorf("rupa supera el techo de 100 MB tras la poda: %d", total)
+		return total, fmt.Errorf("rupa supera el techo de %d MB tras la poda: %d", rupaGetConfig().Tuning.HardLimitMB, total)
 	}
 	return total, nil
 }

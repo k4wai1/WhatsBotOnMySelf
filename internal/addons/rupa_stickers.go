@@ -21,7 +21,7 @@ var rupaVision = func(dataURL, prompt string) (string, error) {
 }
 
 func rupaStickerCatalog(db *sql.DB) []string {
-	rows, err := db.Query(`SELECT description FROM rupa_stickers ORDER BY uses DESC, id DESC LIMIT 60`)
+	rows, err := db.Query(`SELECT description FROM rupa_stickers ORDER BY uses DESC, id DESC LIMIT ?`, rupaGetConfig().Tuning.MaxStickers)
 	if err != nil {
 		return nil
 	}
@@ -80,7 +80,7 @@ func rupaMaybeSteal(ctx *core.Context, db *sql.DB, msg *events.Message) {
 	desc := "sticker"
 	if rupaVision != nil && llmAvailable() {
 		dataURL := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(data)
-		if d, err := rupaVision(dataURL, "Describe este sticker en pocas palabras para recordarlo."); err == nil && d != "" {
+		if d, err := rupaVision(dataURL, rupaGetConfig().VisionStickerPrompt); err == nil && d != "" {
 			desc = d
 		}
 	}

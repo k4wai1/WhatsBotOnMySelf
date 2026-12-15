@@ -54,6 +54,7 @@ var (
 )
 
 func rupaInit(client *whatsmeow.Client, st *store.Store) error {
+	rupaEnsureConfig()
 	db, err := rupaOpenDB()
 	if err != nil {
 		return err
@@ -106,6 +107,7 @@ func (Rupa) Handle(ctx *core.Context) error {
 	if ctx == nil {
 		return nil
 	}
+	rupaEnsureConfig()
 	db := rupaCurrentDB()
 	if db == nil {
 		var err error
@@ -169,7 +171,7 @@ func (Rupa) Handle(ctx *core.Context) error {
 		if err != nil {
 			return ctx.SendText("❌ " + err.Error())
 		}
-		return ctx.SendText(fmt.Sprintf("📊 Rupa: %.1f MB / 100 MB", float64(total)/(1024*1024)))
+		return ctx.SendText(fmt.Sprintf("📊 Rupa: %.1f MB / %d MB", float64(total)/(1024*1024), rupaGetConfig().Tuning.HardLimitMB))
 	}
 
 	raw := strings.TrimSpace(strings.Join(ctx.Args, " "))
@@ -256,7 +258,7 @@ func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
 		p.Timer.Stop()
 	}
 	ctxCopy := *ctx
-	delay := rupaDebounce
+	delay := time.Duration(rupaGetConfig().Tuning.DebounceSeconds * float64(time.Second))
 	if forced {
 		delay = 0
 	}
@@ -354,9 +356,9 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	summary := strings.TrimSpace(core.ExtractText(plain))
 	switch {
 	case plain.GetImageMessage() != nil:
-		summary = "[IMAGEN]: " + rupaVisionDescribe(dl(plain), "Describe este estado brevemente.")
+		summary = "[IMAGEN]: " + rupaVisionDescribe(dl(plain), rupaGetConfig().VisionImagePrompt)
 	case plain.GetStickerMessage() != nil:
-		summary = "[STICKER]: " + rupaVisionDescribe(dl(plain), "Describe este sticker brevemente.")
+		summary = "[STICKER]: " + rupaVisionDescribe(dl(plain), rupaGetConfig().VisionStickerPrompt)
 	case plain.GetAudioMessage() != nil:
 		summary = "[AUDIO]: " + rupaTranscribe(dl(plain))
 	case plain.GetVideoMessage() != nil:
@@ -367,7 +369,7 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	}
 	author := msg.Info.Sender.String()
 	liked := false
-	if decision, err := rupaLLM("Estado de " + author + ": " + summary + "\n¿Te gusta? Responde SOLO JSON: {\"like\":true/false}"); err == nil {
+	if decision, err := rupaLLM(fmt.Sprintf(rupaGetConfig().StatusLikePrompt, author, summary)); err == nil {
 		liked = strings.Contains(strings.ToLower(decision), "\"like\":true")
 	}
 	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,?,?,?)`,
@@ -423,9 +425,9 @@ MENSAJES RECIENTES:
 
 Decide si respondes. Devuelve SOLO JSON con:
 {"action":"reply|ignore","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","send_voice":false,"want_voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
-Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hablas, sé natural, breve y en personaje; no menciones SQLite ni que eres IA.`,
+%s`,
 		p.Chat.String(), perspective, jid, jid, name, affinity, interactions, opinion, owner, rupaOwnerName(),
-		strings.Join(memories, " | "), strings.Join(stickers, " | "), strings.Join(p.Lines, "\n- "))
+		strings.Join(memories, " | "), strings.Join(stickers, " | "), rupaGetConfig().System1Rules, strings.Join(p.Lines, "\n- "))
 
 	decision, err := rupaDecide(prompt)
 	if err != nil {
@@ -470,6 +472,12 @@ Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hab
 		}
 	}
 	wantVoice := decision.SendVoice || decision.WantVoice || decision.Voice || explicitVoice
+	if !wantVoice {
+		p := rupaGetConfig().Tuning.VoiceReplyProbability
+		if p > 0 && time.Now().UnixNano()%1000 < int64(p*1000) {
+			wantVoice = true
+		}
+	}
 	if !rupaSendAllowed(db, p, runCtx) {
 		return
 	}
@@ -503,8 +511,8 @@ Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hab
 	if len(bubbles) == 0 && strings.TrimSpace(decision.Text) != "" {
 		bubbles = []string{decision.Text}
 	}
-	if len(bubbles) > 3 {
-		bubbles = bubbles[:3]
+	if max := rupaGetConfig().Tuning.MaxBubbles; len(bubbles) > max {
+		bubbles = bubbles[:max]
 	}
 	if len(bubbles) > 0 {
 		rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
@@ -541,7 +549,7 @@ func rupaMediaHint(ctx *core.Context, kind string) string {
 	case "image", "sticker":
 		if rupaVision != nil && llmAvailable() {
 			url := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(data)
-			if desc, err := rupaVision(url, "Describe brevemente qué muestra esta imagen o sticker."); err == nil && desc != "" {
+			if desc, err := rupaVision(url, rupaGetConfig().VisionImagePrompt); err == nil && desc != "" {
 				return desc
 			}
 		}

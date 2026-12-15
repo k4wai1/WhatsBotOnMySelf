@@ -193,10 +193,10 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 		qKind := "TEXTO"
 		if q.GetImageMessage() != nil {
 			qKind = "IMAGEN"
-			qText = rupaVisionDescribe(dl(q), "Describe esta imagen brevemente.")
+			qText = rupaVisionDescribe(dl(q), rupaGetConfig().VisionImagePrompt)
 		} else if q.GetStickerMessage() != nil {
 			qKind = "STICKER"
-			qText = rupaVisionDescribe(dl(q), "Describe este sticker brevemente.")
+			qText = rupaVisionDescribe(dl(q), rupaGetConfig().VisionStickerPrompt)
 		} else if q.GetAudioMessage() != nil {
 			qKind = "AUDIO"
 			qText = rupaTranscribe(dl(q))
@@ -211,10 +211,10 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 	var stickerBytes []byte
 	switch {
 	case plain.GetImageMessage() != nil:
-		text = "[IMAGEN ADJUNTA]: " + rupaVisionDescribe(dl(plain), "Describe esta imagen detalladamente.")
+		text = "[IMAGEN ADJUNTA]: " + rupaVisionDescribe(dl(plain), rupaGetConfig().VisionImagePrompt)
 	case plain.GetStickerMessage() != nil:
 		stickerBytes = dl(plain)
-		text = "[STICKER]: " + rupaVisionDescribe(stickerBytes, "Describe este sticker brevemente.")
+		text = "[STICKER]: " + rupaVisionDescribe(stickerBytes, rupaGetConfig().VisionStickerPrompt)
 	case plain.GetAudioMessage() != nil:
 		data := dl(plain)
 		text = fmt.Sprintf("[NOTA DE VOZ — transcripción]: %q", rupaTranscribe(data))

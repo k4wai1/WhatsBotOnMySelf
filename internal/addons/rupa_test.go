@@ -3,6 +3,7 @@ package addons
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -48,11 +49,16 @@ func rupaSetup(t *testing.T) (*sql.DB, func()) {
 	dir := t.TempDir()
 	core.SetRoot(dir)
 	prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay, prevHumanMin, prevHumanMax := rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay, rupaHumanMin, rupaHumanMax
+	prevCfgPath, prevCfgData, prevCfgMod := rupaConfigPath, rupaConfigData, rupaConfigMod
 	rupaDBPath = func() string { return filepath.Join(dir, "rupa.db") }
 	rupaStickersDir = func() string { return filepath.Join(dir, "stickers") }
 	rupaClient, rupaStoreDB = nil, nil
 	rupaBubbleDelay = 0
 	rupaHumanMin, rupaHumanMax = 0, 0
+	rupaConfigPath = func() string { return filepath.Join(dir, "rupa_config.json") }
+	rupaConfigData = rupaDefaultConfig()
+	rupaConfigData.Tuning.DebounceSeconds = 0.02
+	rupaConfigMod = time.Time{}
 	db, err := rupaOpenDB()
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +67,7 @@ func rupaSetup(t *testing.T) (*sql.DB, func()) {
 	return db, func() {
 		_ = db.Close()
 		rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay, rupaHumanMin, rupaHumanMax = prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay, prevHumanMin, prevHumanMax
+		rupaConfigPath, rupaConfigData, rupaConfigMod = prevCfgPath, prevCfgData, prevCfgMod
 	}
 }
 
@@ -593,5 +600,56 @@ func TestRupaForzadoNoFiltraHistorial(t *testing.T) {
 		Lines: []string{history}, RawText: "Que", Forced: true})
 	if len(c.texts) != 1 || c.texts[0] != "Que" {
 		t.Fatalf("filtró historial: %#v", c.texts)
+	}
+}
+
+func TestRupaConfigDefault(t *testing.T) {
+	dir := t.TempDir()
+	prev := rupaConfigPath
+	rupaConfigPath = func() string { return filepath.Join(dir, "rupa_config.json") }
+	prevData, prevMod := rupaConfigData, rupaConfigMod
+	rupaConfigData, rupaConfigMod = rupaConfig{}, time.Time{}
+	defer func() { rupaConfigPath, rupaConfigData, rupaConfigMod = prev, prevData, prevMod }()
+
+	rupaEnsureConfig()
+	cfg := rupaGetConfig()
+	if !strings.Contains(cfg.System1Prompt, "Rupa") || cfg.Tuning.MaxStickers != 60 {
+		t.Fatalf("defaults=%+v", cfg)
+	}
+	if _, err := os.Stat(rupaConfigPath()); err != nil {
+		t.Fatalf("rupa_config.json no creado: %v", err)
+	}
+}
+
+func TestRupaConfigHotReload(t *testing.T) {
+	dir := t.TempDir()
+	prev := rupaConfigPath
+	path := filepath.Join(dir, "rupa_config.json")
+	rupaConfigPath = func() string { return path }
+	prevData, prevMod := rupaConfigData, rupaConfigMod
+	rupaConfigData, rupaConfigMod = rupaConfig{}, time.Time{}
+	defer func() { rupaConfigPath, rupaConfigData, rupaConfigMod = prev, prevData, prevMod }()
+
+	first := map[string]any{
+		"system1_prompt": "PROMPT_UNO", "owner_name": "Uno",
+		"tuning": map[string]any{"max_bubbles": 2, "max_stickers": 60, "soft_limit_mb": 90, "hard_limit_mb": 100},
+	}
+	raw, _ := json.Marshal(first)
+	_ = os.WriteFile(path, raw, 0o600)
+	if got := rupaGetConfig(); got.System1Prompt != "PROMPT_UNO" || got.OwnerName != "Uno" {
+		t.Fatalf("primera carga=%+v", got)
+	}
+
+	second := map[string]any{
+		"system1_prompt": "PROMPT_DOS", "owner_name": "Dos",
+		"tuning": map[string]any{"max_bubbles": 1, "max_stickers": 60, "soft_limit_mb": 90, "hard_limit_mb": 100},
+	}
+	raw, _ = json.Marshal(second)
+	_ = os.WriteFile(path, raw, 0o600)
+	old := time.Now().Add(-2 * time.Second)
+	_ = os.Chtimes(path, old, old)
+	time.Sleep(20 * time.Millisecond)
+	if got := rupaGetConfig(); got.System1Prompt != "PROMPT_DOS" || got.OwnerName != "Dos" {
+		t.Fatalf("recarga=%+v", got)
 	}
 }
