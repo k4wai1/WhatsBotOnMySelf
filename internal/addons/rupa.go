@@ -364,6 +364,10 @@ func rupaObserve(evt any) {
 	}
 	if stickerBytes != nil && enabled {
 		rupaCacheStickerCandidate(msg.Info.Chat.String(), stickerBytes)
+		go func() {
+			defer func() { _ = recover() }()
+			rupaMaybeSteal(ctx, db, msg)
+		}()
 	}
 	rupaEnqueue(ctx, line, mentioned, text)
 

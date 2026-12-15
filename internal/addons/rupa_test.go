@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -710,5 +712,61 @@ func TestRupaAudioFallaTranscripcion(t *testing.T) {
 	line, _ := rupaBuildLine(ctx, msg, func(*waE2E.Message) ([]byte, error) { return nil, nil })
 	if !strings.Contains(line, "[NOTA DE VOZ (5s) — no se pudo transcribir el audio]") {
 		t.Fatalf("línea=%q", line)
+	}
+}
+
+func TestRupaStickerDeduplicaHash(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	data := []byte("mismo-webp")
+	rupaSaveSticker(db, data, "gato")
+	rupaSaveSticker(db, data, "gato")
+	var rows int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_stickers`).Scan(&rows)
+	files, _ := os.ReadDir(rupaStickersDir())
+	if rows != 1 || len(files) != 1 {
+		t.Fatalf("filas=%d archivos=%d", rows, len(files))
+	}
+}
+
+func TestRupaStickerTopeConcurrente(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	var wg sync.WaitGroup
+	for i := 0; i < 70; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			rupaSaveSticker(db, []byte(fmt.Sprintf("sticker-%d", i)), "s")
+		}(i)
+	}
+	wg.Wait()
+	var rows int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_stickers`).Scan(&rows)
+	files, _ := os.ReadDir(rupaStickersDir())
+	max := rupaGetConfig().Tuning.MaxStickers
+	if rows > max || len(files) > max {
+		t.Fatalf("filas=%d archivos=%d tope=%d", rows, len(files), max)
+	}
+}
+
+func TestRupaSticker61Conserva60(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	var first string
+	for i := 0; i <= rupaGetConfig().Tuning.MaxStickers; i++ {
+		rupaSaveSticker(db, []byte(fmt.Sprintf("secuencial-%d", i)), "s")
+		if i == 0 {
+			_ = db.QueryRow(`SELECT file FROM rupa_stickers ORDER BY id ASC LIMIT 1`).Scan(&first)
+		}
+	}
+	var rows int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_stickers`).Scan(&rows)
+	files, _ := os.ReadDir(rupaStickersDir())
+	if rows != rupaGetConfig().Tuning.MaxStickers || len(files) != rupaGetConfig().Tuning.MaxStickers {
+		t.Fatalf("filas=%d archivos=%d", rows, len(files))
+	}
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Fatalf("el sticker más antiguo no fue eliminado: %s", first)
 	}
 }

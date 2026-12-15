@@ -74,6 +74,30 @@ func rupaMigrate(db *sql.DB) error {
 			return err
 		}
 	}
+	for _, col := range []struct{ name, def string }{
+		{"hash", "TEXT"}, {"last_used", "INTEGER"},
+	} {
+		rows, err := db.Query(`PRAGMA table_info(rupa_stickers)`)
+		if err != nil {
+			return err
+		}
+		found := false
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt any
+			if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == col.name {
+				found = true
+			}
+		}
+		_ = rows.Close()
+		if !found {
+			if _, err := db.Exec(`ALTER TABLE rupa_stickers ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

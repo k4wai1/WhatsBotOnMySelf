@@ -98,6 +98,12 @@ func rupaPrune(db *sql.DB, force bool) (int64, error) {
 }
 
 func rupaEvictStickers(db *sql.DB, dir string, keepBytes int64) {
+	rupaStickerMu.Lock()
+	defer rupaStickerMu.Unlock()
+	rupaEvictStickersLocked(db, dir, keepBytes)
+}
+
+func rupaEvictStickersLocked(db *sql.DB, dir string, keepBytes int64) {
 	rows, err := db.Query(`SELECT id,file FROM rupa_stickers ORDER BY uses ASC, id ASC`)
 	if err != nil {
 		return
@@ -116,7 +122,7 @@ func rupaEvictStickers(db *sql.DB, dir string, keepBytes int64) {
 	_ = rows.Close()
 
 	count := len(all)
-	for count > rupaMaxStickers && len(all) > 0 {
+	for count > rupaGetConfig().Tuning.MaxStickers && len(all) > 0 {
 		old := all[0]
 		_ = os.Remove(filepath.Join(dir, filepath.Base(old.file)))
 		_, _ = db.Exec(`DELETE FROM rupa_stickers WHERE id=?`, old.id)
