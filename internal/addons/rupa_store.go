@@ -29,7 +29,6 @@ var (
 	rupaHardCap     atomic.Int64
 	rupaPruneStart  atomic.Int64
 	rupaPruneStop   atomic.Int64
-	rupaMaxStickers = 60
 	rupaDBPath      = func() string { return core.DataPath("rupa.db") }
 	rupaStickersDir = func() string { return core.DataPath("assets", "stickers_rupa") }
 	rupaOpenDB      = openRupaDB
@@ -151,6 +150,23 @@ func rupaTouchUser(db *sql.DB, jid, name string, delta int) {
 		jid, name, delta, now)
 	if err != nil {
 		slogRupa("touch user", err)
+	}
+}
+
+// rupaBumpInteractions registra una interacción sin alterar la afinidad: esa
+// sola la decide el delta de S2.
+func rupaBumpInteractions(db *sql.DB, jid, name string) {
+	if jid == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	_, err := db.Exec(`INSERT INTO rupa_users(jid,name,affinity,interactions,updated)
+		VALUES(?,?,0,1,?) ON CONFLICT(jid) DO UPDATE SET
+		name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE rupa_users.name END,
+		interactions=rupa_users.interactions+1, updated=excluded.updated`,
+		jid, name, now)
+	if err != nil {
+		slogRupa("contar interacción", err)
 	}
 }
 

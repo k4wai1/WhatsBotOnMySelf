@@ -41,7 +41,8 @@ type rupaDecision struct {
 	WantVoice   bool     `json:"want_voice"`
 	Mark        string   `json:"mark"`
 	Importance  int      `json:"importance"`
-	Search      string   `json:"search"`
+	ToolName    string   `json:"tool_name"`
+	ToolQuery   string   `json:"tool_query"`
 	Perspective string   `json:"perspective"`
 }
 

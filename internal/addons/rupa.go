@@ -3,7 +3,6 @@ package addons
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -48,7 +47,6 @@ var (
 	rupaStore     *store.Store
 	rupaStoreDB   *sql.DB
 	rupaHeartbeat = 15 * time.Minute
-	rupaDebounce  = 5 * time.Second
 	rupaRuns      = map[string]context.CancelFunc{}
 	rupaRunIDs    = map[string]uint64{}
 	rupaRunSeq    uint64
@@ -449,6 +447,35 @@ func rupaParticipantJIDs(lines []string) []string {
 	return out
 }
 
+func rupaToolObservation(db *sql.DB, jid string, p *rupaPending, decision rupaDecision) string {
+	switch decision.ToolName {
+	case "buscar_historial":
+		found := rupaSearchMemories(db, decision.ToolQuery, jid, 5)
+		if len(found) == 0 {
+			return "(sin recuerdos coincidentes)"
+		}
+		return strings.Join(found, " | ")
+	case "ver_estados":
+		jids := rupaParticipantJIDs(p.Lines)
+		if jid != "" && !containsString(jids, jid) {
+			jids = append(jids, jid)
+		}
+		states := rupaActiveStates(db, jids)
+		if len(states) == 0 {
+			return "(sin estados vigentes)"
+		}
+		return strings.Join(states, " | ")
+	case "buscar_sticker":
+		found := rupaSearchStickerDescriptions(db, decision.ToolQuery)
+		if len(found) == 0 {
+			return "(sin stickers coincidentes)"
+		}
+		return strings.Join(found, " | ")
+	default:
+		return "(herramienta desconocida: " + decision.ToolName + ")"
+	}
+}
+
 func rupaRespond(ctx *core.Context, p *rupaPending) {
 	db := rupaCurrentDB()
 	if db == nil || len(p.Lines) == 0 {
@@ -481,7 +508,8 @@ MENSAJES RECIENTES:
 - %s
 
 Decide si respondes. Devuelve SOLO JSON con:
-{"action":"reply|ignore","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","send_voice":false,"want_voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
+{"action":"reply|react|ignore|tool","tool_name":"buscar_historial|ver_estados|buscar_sticker","tool_query":"consulta","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","send_voice":false,"want_voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
+Si necesitas memoria, estados vigentes o stickers, elige action:"tool" con tool_name y tool_query; recibirás el resultado real como OBSERVACIÓN y entonces darás la acción final (reply/react/ignore). Máximo 3 herramientas por turno.
 %s`,
 		p.Chat.String(), perspective, jid, jid, name, affinity, interactions, opinion, owner, rupaOwnerName(),
 		strings.Join(memories, " | "), strings.Join(states, " | "), strings.Join(stickers, " | "), rupaGetConfig().System1Rules, strings.Join(p.Lines, "\n- "))
@@ -491,7 +519,7 @@ Decide si respondes. Devuelve SOLO JSON con:
 		return
 	}
 	forceReply := func() {
-		if p.Forced && decision.Action != "reply" {
+		if p.Forced && decision.Action != "reply" && decision.Action != "tool" {
 			decision.Action = "reply"
 			if decision.Text == "" && len(decision.Bubbles) == 0 {
 				decision.Text = strings.TrimSpace(p.RawText)
@@ -502,16 +530,16 @@ Decide si respondes. Devuelve SOLO JSON con:
 		}
 	}
 	forceReply()
-	for iter := 0; iter < 3 && decision.Action != "ignore" && decision.Search != ""; iter++ {
-		found := rupaSearchMemories(db, decision.Search, jid, 5)
-		prompt += "\nHERRAMIENTA buscar_historial: " + strings.Join(found, " | ")
+	for iter := 0; iter < 3 && decision.Action == "tool"; iter++ {
+		observation := rupaToolObservation(db, jid, p, decision)
+		prompt += "\nOBSERVACIÓN HERRAMIENTA " + decision.ToolName + ": " + observation
 		decision, err = rupaDecide(runCtx, prompt)
 		if err != nil {
 			return
 		}
 		forceReply()
 	}
-	if decision.Action == "ignore" {
+	if decision.Action == "tool" || decision.Action == "ignore" {
 		return
 	}
 	if decision.Perspective != "" {
@@ -585,32 +613,11 @@ Decide si respondes. Devuelve SOLO JSON con:
 	if !rupaSendAllowed(db, p, runCtx) {
 		return
 	}
-	rupaTouchUser(db, jid, name, 1)
+	rupaBumpInteractions(db, jid, name)
 	go func() {
 		defer func() { _ = recover() }()
 		rupaRunSystem2(db, p.Chat.String(), jid, p.Lines)
 	}()
-}
-
-func rupaMediaHint(ctx *core.Context, kind string) string {
-	data, err := ctx.DownloadMedia()
-	if err != nil || len(data) == 0 {
-		return "(no disponible)"
-	}
-	switch kind {
-	case "audio":
-		if text, err := transTranscribir(data); err == nil && text != "" {
-			return text
-		}
-	case "image", "sticker":
-		if rupaVision != nil && llmAvailable() {
-			url := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(data)
-			if desc, err := rupaVision(url, rupaGetConfig().VisionImagePrompt); err == nil && desc != "" {
-				return desc
-			}
-		}
-	}
-	return "(sin detalle)"
 }
 
 func rupaGroupInfo(ctx *core.Context) *types.GroupInfo {

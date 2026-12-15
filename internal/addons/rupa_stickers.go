@@ -46,6 +46,31 @@ func rupaStickerCatalog(db *sql.DB) []string {
 	return out
 }
 
+// rupaSearchStickerDescriptions devuelve descripciones reales de los stickers
+// guardados que coinciden con la consulta de la herramienta.
+func rupaSearchStickerDescriptions(db *sql.DB, query string) []string {
+	q := `SELECT description FROM rupa_stickers WHERE description<>''`
+	args := []any{}
+	if strings.TrimSpace(query) != "" {
+		q += ` AND description LIKE ?`
+		args = append(args, "%"+strings.TrimSpace(query)+"%")
+	}
+	q += ` ORDER BY uses DESC, id DESC LIMIT 5`
+	rows, err := db.Query(q, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var d string
+		if rows.Scan(&d) == nil && d != "" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 func rupaSendSticker(ctx *core.Context, db *sql.DB, desc string) bool {
 	var file, idstr string
 	var id int64

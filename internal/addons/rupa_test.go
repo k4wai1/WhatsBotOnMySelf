@@ -199,7 +199,8 @@ func TestRupaTope60Stickers(t *testing.T) {
 	defer cleanup()
 	dir := rupaStickersDir()
 	_ = os.MkdirAll(dir, 0o755)
-	for i := 0; i < rupaMaxStickers+3; i++ {
+	maxStickers := rupaGetConfig().Tuning.MaxStickers
+	for i := 0; i < maxStickers+3; i++ {
 		name := filepath.Join(dir, "s"+string(rune('a'+i/60))+"_"+strconv.Itoa(i)+".webp")
 		_ = os.WriteFile(name, []byte("sticker"), 0o600)
 		_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,0,?)`, name, "s", i)
@@ -207,11 +208,11 @@ func TestRupaTope60Stickers(t *testing.T) {
 	rupaEvictStickers(db, dir, 1<<20)
 	var count int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_stickers`).Scan(&count)
-	if count != rupaMaxStickers {
-		t.Fatalf("stickers=%d, esperaba %d", count, rupaMaxStickers)
+	if count != maxStickers {
+		t.Fatalf("stickers=%d, esperaba %d", count, maxStickers)
 	}
 	entries, _ := os.ReadDir(dir)
-	if len(entries) != rupaMaxStickers {
+	if len(entries) != maxStickers {
 		t.Fatalf("archivos=%d", len(entries))
 	}
 }
@@ -504,9 +505,9 @@ func TestRupaPruneForzado(t *testing.T) {
 func TestRupaDebounceRafaga(t *testing.T) {
 	_, cleanup := rupaSetup(t)
 	defer cleanup()
-	prevDebounce := rupaDebounce
-	rupaDebounce = 20 * time.Millisecond
-	defer func() { rupaDebounce = prevDebounce }()
+	prevDebounce := rupaConfigData.Tuning.DebounceSeconds
+	rupaConfigData.Tuning.DebounceSeconds = 0.02
+	defer func() { rupaConfigData.Tuning.DebounceSeconds = prevDebounce }()
 	done := make(chan string, 1)
 	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
 		done <- prompt
@@ -528,26 +529,144 @@ func TestRupaDebounceRafaga(t *testing.T) {
 	}
 }
 
-func TestRupaHerramientaBuscar(t *testing.T) {
+func TestRupaAfinidadSinMasUno(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
 	_ = rupaSetSetting(db, "dms", true)
-	rupaAddMemory(db, "584333333333@s.whatsapp.net", "g", "le gusta el café", 6, nil)
+	prevURL, prevKey := llmServerURL, llmServerKey
+	llmServerURL = func() string { return "" }
+	llmServerKey = func() string { return "" }
+	t.Cleanup(func() { llmServerURL, llmServerKey = prevURL, prevKey })
+	t.Setenv("DEEPSEEK_API_KEY", "")
+
+	jid := "584333333333@s.whatsapp.net"
+	rupaDecide = func(ctx context.Context, _ string) (rupaDecision, error) {
+		if ctx == nil {
+			t.Fatal("rupaDecide recibió un ctx nil")
+		}
+		return rupaDecision{Action: "reply", Text: "ok", Mark: "le gusta el té", Importance: 6}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, jid, "rupa", "hola")
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}})
+	name, _, affinity, interactions := rupaUser(db, jid)
+	if affinity != 0 || interactions != 1 || name == "" {
+		t.Fatalf("affinity=%d interactions=%d name=%q", affinity, interactions, name)
+	}
+}
+
+func TestRupaBucleHerramientas(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
+	jid := "584333333333@s.whatsapp.net"
+	rupaAddMemory(db, jid, "g", "le gusta el café con leche", 6, nil)
+	now := time.Now().UnixMilli()
+	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
+		jid, "ESTADO_REAL_VIGENTE", now, now+int64(time.Hour/time.Millisecond))
+	dir := rupaStickersDir()
+	_ = os.MkdirAll(dir, 0o755)
+	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,1,?)`,
+		filepath.Join(dir, "gato.webp"), "gato feliz", 1)
+
+	type llamada struct {
+		ctx    context.Context
+		prompt string
+	}
+	var llamadas []llamada
+	decisiones := []rupaDecision{
+		{Action: "tool", ToolName: "buscar_historial", ToolQuery: "café"},
+		{Action: "tool", ToolName: "ver_estados", ToolQuery: "estados"},
+		{Action: "tool", ToolName: "buscar_sticker", ToolQuery: "gato"},
+		{Action: "reply", Text: "Ya sé que te gusta el café con leche"},
+	}
+	rupaDecide = func(ctx context.Context, prompt string) (rupaDecision, error) {
+		if ctx == nil {
+			t.Fatal("rupaDecide recibió un ctx nil")
+		}
+		llamadas = append(llamadas, llamada{ctx: ctx, prompt: prompt})
+		i := len(llamadas) - 1
+		if i >= len(decisiones) {
+			i = len(decisiones) - 1
+		}
+		return decisiones[i], nil
+	}
+
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, jid, "rupa", "hola")
+	line := "[12:00] Luis (@" + jid + "): hola"
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{line}})
+
+	if len(llamadas) != 4 {
+		t.Fatalf("llamadas a S1=%d, esperaba 1 inicial + 3 herramientas", len(llamadas))
+	}
+	observaciones := []struct{ tool, real string }{
+		{"buscar_historial", "le gusta el café con leche"},
+		{"ver_estados", "ESTADO_REAL_VIGENTE"},
+		{"buscar_sticker", "gato feliz"},
+	}
+	for i, obs := range observaciones {
+		p := llamadas[i+1].prompt
+		if !strings.Contains(p, "OBSERVACIÓN HERRAMIENTA "+obs.tool) || !strings.Contains(p, obs.real) {
+			t.Fatalf("observación %d (%s) ausente o sin dato real: %q", i, obs.tool, p)
+		}
+	}
+	final := llamadas[3].prompt
+	for _, obs := range observaciones {
+		if !strings.Contains(final, obs.real) {
+			t.Fatalf("la observación %s no se acumuló en la última consulta: %q", obs.tool, final)
+		}
+	}
+	if len(c.texts) != 1 || c.texts[0] != "Ya sé que te gusta el café con leche" {
+		t.Fatalf("textos=%#v", c.texts)
+	}
+}
+
+func TestRupaBucleHerramientasTopeTres(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
 	calls := 0
-	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
+	rupaDecide = func(ctx context.Context, _ string) (rupaDecision, error) {
+		if ctx == nil {
+			t.Fatal("rupaDecide recibió un ctx nil")
+		}
 		calls++
-		if calls == 1 {
-			return rupaDecision{Action: "reply", Search: "café"}, nil
-		}
-		if !strings.Contains(prompt, "HERRAMIENTA buscar_historial") || !strings.Contains(prompt, "le gusta el café") {
-			t.Fatalf("prompt sin herramienta: %q", prompt)
-		}
-		return rupaDecision{Action: "reply", Text: "ok"}, nil
+		return rupaDecision{Action: "tool", ToolName: "buscar_historial", ToolQuery: "x"}, nil
 	}
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
 	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}})
-	if calls != 2 || len(c.texts) != 1 {
+	if calls != 4 {
+		t.Fatalf("llamadas a S1=%d, esperaba 1 inicial + 3 herramientas", calls)
+	}
+	if len(c.texts) != 0 {
+		t.Fatalf("no debía responder tras agotar las herramientas: %#v", c.texts)
+	}
+}
+
+func TestRupaForzadoNoConvierteTool(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
+	calls := 0
+	rupaDecide = func(ctx context.Context, prompt string) (rupaDecision, error) {
+		if ctx == nil {
+			t.Fatal("rupaDecide recibió un ctx nil")
+		}
+		calls++
+		if calls == 1 {
+			return rupaDecision{Action: "tool", ToolName: "buscar_historial", ToolQuery: "café"}, nil
+		}
+		if !strings.Contains(prompt, "OBSERVACIÓN HERRAMIENTA buscar_historial") {
+			t.Fatalf("forced convirtió tool en reply antes de la observación: %q", prompt)
+		}
+		return rupaDecision{Action: "reply", Text: "respuesta real"}, nil
+	}
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, RawText: "hola", Forced: true})
+	if calls != 2 || len(c.texts) != 1 || c.texts[0] != "respuesta real" {
 		t.Fatalf("calls=%d texts=%#v", calls, c.texts)
 	}
 }

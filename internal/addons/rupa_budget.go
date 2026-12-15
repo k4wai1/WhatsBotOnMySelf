@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 )
 
@@ -140,21 +139,4 @@ func rupaEvictStickersLocked(db *sql.DB, dir string, keepBytes int64) {
 		total = rupaDirSize(dir)
 		all = all[1:]
 	}
-}
-
-func rupaSortedMemoryIDs(db *sql.DB) []int64 {
-	rows, err := db.Query(`SELECT id FROM rupa_memories ORDER BY importance ASC, created ASC`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	ids := []int64{}
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids
 }
