@@ -653,3 +653,62 @@ func TestRupaConfigHotReload(t *testing.T) {
 		t.Fatalf("recarga=%+v", got)
 	}
 }
+
+func TestRupaObserverIgnoraComandos(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetChat(db, "1205@g.us", true)
+	for _, text := range []string{"!tr", "/help", ",st"} {
+		jid, _ := types.ParseJID("584888888888@s.whatsapp.net")
+		chat, _ := types.ParseJID("1205@g.us")
+		msg := &events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: jid}},
+			Message: &waE2E.Message{Conversation: proto.String(text)},
+		}
+		rupaObserve(msg)
+	}
+	rupaMu.Lock()
+	n := len(rupaPendingM)
+	rupaMu.Unlock()
+	if n != 0 {
+		t.Fatalf("rupaEnqueue disparado %d veces", n)
+	}
+}
+
+func TestRupaObserverIgnoraPropio(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetChat(db, "1205@g.us", true)
+	jid, _ := types.ParseJID("584888888888@s.whatsapp.net")
+	chat, _ := types.ParseJID("1205@g.us")
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: jid, IsFromMe: true}},
+		Message: &waE2E.Message{Conversation: proto.String("respuesta自动 del bot")},
+	}
+	rupaObserve(msg)
+	rupaMu.Lock()
+	n := len(rupaPendingM)
+	rupaMu.Unlock()
+	if n != 0 {
+		t.Fatalf("mensaje propio encolado %d veces", n)
+	}
+}
+
+func TestRupaAudioFallaTranscripcion(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+	if got := rupaTranscribe(nil, 5); !strings.Contains(got, "no se pudo transcribir el audio") {
+		t.Fatalf("etiqueta=%q", got)
+	}
+	jid, _ := types.ParseJID("584888888888@s.whatsapp.net")
+	chat, _ := types.ParseJID("1205@g.us")
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: jid}, ID: "A1"},
+		Message: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{Seconds: proto.Uint32(5)}},
+	}
+	ctx := &core.Context{Message: msg}
+	line, _ := rupaBuildLine(ctx, msg, func(*waE2E.Message) ([]byte, error) { return nil, nil })
+	if !strings.Contains(line, "[NOTA DE VOZ (5s) — no se pudo transcribir el audio]") {
+		t.Fatalf("línea=%q", line)
+	}
+}

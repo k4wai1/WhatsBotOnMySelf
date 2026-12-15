@@ -140,13 +140,14 @@ func rupaVisionDescribe(data []byte, prompt string) string {
 	return strings.TrimSpace(desc)
 }
 
-func rupaTranscribe(data []byte) string {
+func rupaTranscribe(data []byte, seconds uint32) string {
+	fail := fmt.Sprintf("[NOTA DE VOZ (%ds) — no se pudo transcribir el audio]", seconds)
 	if len(data) == 0 {
-		return "[sin audio]"
+		return fail
 	}
 	text, err := transTranscribir(data)
 	if err != nil || strings.TrimSpace(text) == "" {
-		return "[transcripción no disponible]"
+		return fail
 	}
 	return strings.TrimSpace(text)
 }
@@ -199,7 +200,7 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 			qText = rupaVisionDescribe(dl(q), rupaGetConfig().VisionStickerPrompt)
 		} else if q.GetAudioMessage() != nil {
 			qKind = "AUDIO"
-			qText = rupaTranscribe(dl(q))
+			qText = rupaTranscribe(dl(q), q.GetAudioMessage().GetSeconds())
 		}
 		quoted = fmt.Sprintf(" [respondiendo a %s (%s: %q)]", qName, qKind, qText)
 		if e, ok := rupaFindStanza(msg.Info.Chat.String(), ci.GetStanzaID()); ok {
@@ -217,7 +218,12 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 		text = "[STICKER]: " + rupaVisionDescribe(stickerBytes, rupaGetConfig().VisionStickerPrompt)
 	case plain.GetAudioMessage() != nil:
 		data := dl(plain)
-		text = fmt.Sprintf("[NOTA DE VOZ — transcripción]: %q", rupaTranscribe(data))
+		trans := rupaTranscribe(data, plain.GetAudioMessage().GetSeconds())
+		if strings.HasPrefix(trans, "[NOTA DE VOZ (") {
+			text = trans
+		} else {
+			text = fmt.Sprintf("[NOTA DE VOZ — transcripción]: %q", trans)
+		}
 	case plain.GetVideoMessage() != nil:
 		text = rupaDescribeVideo(ctx, plain, download)
 	}
@@ -261,7 +267,7 @@ func rupaDescribeVideo(ctx *core.Context, plain *waE2E.Message, download func(*w
 	audio, dur, err := rupaExtractAudio(path)
 	if err == nil && len(audio) > 0 {
 		seconds := int(dur / time.Second)
-		return fmt.Sprintf("[VIDEO CON AUDIO (%ds) — transcripción]: %q", seconds, rupaTranscribe(audio))
+		return fmt.Sprintf("[VIDEO CON AUDIO (%ds) — transcripción]: %q", seconds, rupaTranscribe(audio, uint32(seconds)))
 	}
 	return "[VIDEO CON AUDIO: transcripción no disponible]"
 }

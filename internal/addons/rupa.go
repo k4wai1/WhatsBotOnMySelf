@@ -280,9 +280,31 @@ func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
 	rupaMu.Unlock()
 }
 
+func rupaIsCommandText(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	prefixes := []string{",", "!", "/"}
+	if router := core.DefaultRouter(); router != nil && router.Prefixes != nil {
+		if p := router.Prefixes(); len(p) > 0 {
+			prefixes = p
+		}
+	}
+	for _, p := range prefixes {
+		if p != "" && strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func rupaObserve(evt any) {
 	msg, ok := evt.(*events.Message)
 	if !ok || msg == nil || msg.Message == nil {
+		return
+	}
+	if msg.Info.IsFromMe {
 		return
 	}
 	db := rupaCurrentDB()
@@ -311,6 +333,9 @@ func rupaObserve(evt any) {
 		return
 	}
 	text := strings.TrimSpace(core.ExtractText(plain))
+	if rupaIsCommandText(text) {
+		return
+	}
 	mentioned := false
 	if rupaClient != nil && rupaClient.Store.ID != nil {
 		mentioned = strings.Contains(text, "@"+rupaClient.Store.ID.User)
@@ -360,7 +385,7 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	case plain.GetStickerMessage() != nil:
 		summary = "[STICKER]: " + rupaVisionDescribe(dl(plain), rupaGetConfig().VisionStickerPrompt)
 	case plain.GetAudioMessage() != nil:
-		summary = "[AUDIO]: " + rupaTranscribe(dl(plain))
+		summary = "[AUDIO]: " + rupaTranscribe(dl(plain), plain.GetAudioMessage().GetSeconds())
 	case plain.GetVideoMessage() != nil:
 		summary = rupaDescribeVideo(cctx, plain, func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSub(cctx, m) })
 	}
