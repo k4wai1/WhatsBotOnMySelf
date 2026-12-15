@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -24,14 +25,20 @@ const (
 )
 
 var (
-	rupaHardCap     = int64(rupaHardCapMB * 1024 * 1024)
-	rupaPruneStart  = int64(rupaPruneStartMB * 1024 * 1024)
-	rupaPruneStop   = int64(rupaPruneStopMB * 1024 * 1024)
+	rupaHardCap     atomic.Int64
+	rupaPruneStart  atomic.Int64
+	rupaPruneStop   atomic.Int64
 	rupaMaxStickers = 60
 	rupaDBPath      = func() string { return core.DataPath("rupa.db") }
 	rupaStickersDir = func() string { return core.DataPath("assets", "stickers_rupa") }
 	rupaOpenDB      = openRupaDB
 )
+
+func init() {
+	rupaHardCap.Store(int64(rupaHardCapMB) * 1024 * 1024)
+	rupaPruneStart.Store(int64(rupaPruneStartMB) * 1024 * 1024)
+	rupaPruneStop.Store(int64(rupaPruneStopMB) * 1024 * 1024)
+}
 
 func openRupaDB() (*sql.DB, error) {
 	path := rupaDBPath()

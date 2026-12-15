@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -166,7 +168,7 @@ func TestRupaLIDResuelve(t *testing.T) {
 func TestRupaSilencio(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
-	rupaDecide = func(string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
+	rupaDecide = func(context.Context, string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
 	p := &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, Forced: false}
@@ -181,7 +183,7 @@ func TestRupaRespondeBurbujas(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
 	_ = rupaSetSetting(db, "dms", true)
-	rupaDecide = func(string) (rupaDecision, error) {
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
 		return rupaDecision{Action: "reply", Bubbles: []string{"hola", "qué tal"}}, nil
 	}
 	c := &rupaCapture{}
@@ -217,9 +219,10 @@ func TestRupaTope60Stickers(t *testing.T) {
 func TestRupaPodaAutomatica(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
-	prevStart, prevStop := rupaPruneStart, rupaPruneStop
-	rupaPruneStart, rupaPruneStop = 1024, 512
-	defer func() { rupaPruneStart, rupaPruneStop = prevStart, prevStop }()
+	prevStart, prevStop := rupaPruneStart.Load(), rupaPruneStop.Load()
+	rupaPruneStart.Store(1024)
+	rupaPruneStop.Store(512)
+	defer func() { rupaPruneStart.Store(prevStart); rupaPruneStop.Store(prevStop) }()
 
 	dir := rupaStickersDir()
 	_ = os.MkdirAll(dir, 0o755)
@@ -256,7 +259,7 @@ func TestRupaTTSConfig(t *testing.T) {
 func TestRupaForzadoResponde(t *testing.T) {
 	_, cleanup := rupaSetup(t)
 	defer cleanup()
-	rupaDecide = func(string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
+	rupaDecide = func(context.Context, string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
 	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, RawText: "hola", Forced: true})
@@ -328,7 +331,7 @@ func TestRupaPerspectivaEnPrompt(t *testing.T) {
 	defer cleanup()
 	rupaSetPerspective(db, "1205@g.us", "grupo de tecnología")
 	var seen string
-	rupaDecide = func(prompt string) (rupaDecision, error) {
+	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
 		seen = prompt
 		return rupaDecision{Action: "ignore"}, nil
 	}
@@ -368,7 +371,7 @@ func TestRupaReaccionYTopeBurbujas(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
 	_ = rupaSetSetting(db, "dms", true)
-	rupaDecide = func(string) (rupaDecision, error) {
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
 		return rupaDecision{Action: "reply", React: "❤️", Bubbles: []string{"1", "2", "3", "4"}}, nil
 	}
 	c := &rupaCapture{}
@@ -430,7 +433,7 @@ func TestRupaDebounceRafaga(t *testing.T) {
 	rupaDebounce = 20 * time.Millisecond
 	defer func() { rupaDebounce = prevDebounce }()
 	done := make(chan string, 1)
-	rupaDecide = func(prompt string) (rupaDecision, error) {
+	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
 		done <- prompt
 		return rupaDecision{Action: "ignore"}, nil
 	}
@@ -456,7 +459,7 @@ func TestRupaHerramientaBuscar(t *testing.T) {
 	_ = rupaSetSetting(db, "dms", true)
 	rupaAddMemory(db, "584333333333@s.whatsapp.net", "g", "le gusta el café", 6, nil)
 	calls := 0
-	rupaDecide = func(prompt string) (rupaDecision, error) {
+	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
 		calls++
 		if calls == 1 {
 			return rupaDecision{Action: "reply", Search: "café"}, nil
@@ -478,7 +481,7 @@ func TestRupaEstadoLikeYExpiracion(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
 	prev := rupaLLM
-	rupaLLM = func(string) (string, error) { return `{"like":true}`, nil }
+	rupaLLM = func(context.Context, string) (string, error) { return `{"like":true}`, nil }
 	defer func() { rupaLLM = prev }()
 	chat, _ := types.ParseJID("status@broadcast")
 	sender, _ := types.ParseJID("584555555555@s.whatsapp.net")
@@ -594,7 +597,7 @@ func TestRupaForzadoNoFiltraHistorial(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
 	_ = rupaSetSetting(db, "dms", true)
-	rupaDecide = func(string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
+	rupaDecide = func(context.Context, string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "Que")
 	history := "[00:56] 160787184247037:35@lid (@160787184247037:35@lid) [AUDIO: \"[transcripción no disponible]\"]: Que"
@@ -653,6 +656,88 @@ func TestRupaConfigHotReload(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if got := rupaGetConfig(); got.System1Prompt != "PROMPT_DOS" || got.OwnerName != "Dos" {
 		t.Fatalf("recarga=%+v", got)
+	}
+}
+
+func TestRupaConfigJSONCorrupto(t *testing.T) {
+	dir := t.TempDir()
+	prevPath := rupaConfigPath
+	path := filepath.Join(dir, "rupa_config.json")
+	rupaConfigPath = func() string { return path }
+	prevData, prevMod, prevErrLog := rupaConfigData, rupaConfigMod, rupaConfigLastErrLog
+	rupaConfigData, rupaConfigMod, rupaConfigLastErrLog = rupaConfig{}, time.Time{}, time.Time{}
+	defer func() {
+		rupaConfigPath, rupaConfigData, rupaConfigMod, rupaConfigLastErrLog = prevPath, prevData, prevMod, prevErrLog
+	}()
+
+	valid := map[string]any{
+		"system1_prompt": "PROMPT_VALIDO",
+		"tuning":         map[string]any{"max_bubbles": 2, "max_stickers": 60, "soft_limit_mb": 90, "hard_limit_mb": 100},
+	}
+	raw, _ := json.Marshal(valid)
+	_ = os.WriteFile(path, raw, 0o600)
+	old := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(path, old, old)
+	if got := rupaGetConfig(); got.System1Prompt != "PROMPT_VALIDO" {
+		t.Fatalf("carga inicial=%+v", got)
+	}
+
+	_ = os.WriteFile(path, []byte("{ esto no es json"), 0o600)
+	corruptMod := time.Now().Add(-5 * time.Second)
+	_ = os.Chtimes(path, corruptMod, corruptMod)
+	if info, err := os.Stat(path); err == nil {
+		corruptMod = info.ModTime()
+	}
+	if got := rupaGetConfig(); got.System1Prompt != "PROMPT_VALIDO" {
+		t.Fatalf("config corrupta descartó la anterior: %+v", got)
+	}
+	if !rupaConfigMod.Equal(corruptMod) {
+		t.Fatalf("rupaConfigMod=%v, esperaba %v", rupaConfigMod, corruptMod)
+	}
+	if rupaConfigLastErrLog.IsZero() {
+		t.Fatal("no registró el error de configuración")
+	}
+
+	// Con el mismo ModTime no debe volver a leer ni parsear el archivo.
+	other := map[string]any{"system1_prompt": "PROMPT_NUEVO"}
+	raw, _ = json.Marshal(other)
+	_ = os.WriteFile(path, raw, 0o600)
+	_ = os.Chtimes(path, corruptMod, corruptMod)
+	if got := rupaGetConfig(); got.System1Prompt != "PROMPT_VALIDO" {
+		t.Fatalf("releyó un archivo ya procesado: %+v", got)
+	}
+}
+
+func TestRupaCancelacionAbortaLLM(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	defer cleanup()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	t.Setenv("LLM_BASE_URL", srv.URL)
+	t.Setenv("LLM_API_KEY", "test_key")
+	t.Setenv("DEEPSEEK_API_KEY", "")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := rupaLLM(ctx, "hola")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("la llamada cancelada debía fallar")
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("la cancelación tardó %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("rupaLLM no respetó la cancelación del contexto")
 	}
 }
 

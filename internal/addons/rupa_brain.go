@@ -18,8 +18,8 @@ var (
 	rupaOwnerName = func() string {
 		return rupaGetConfig().OwnerName
 	}
-	rupaLLM = func(prompt string) (string, error) {
-		return llmChat(context.Background(), llmRequest{
+	rupaLLM = func(ctx context.Context, prompt string) (string, error) {
+		return llmChat(ctx, llmRequest{
 			Messages: []any{
 				map[string]any{"role": "system", "content": rupaGetConfig().System1Prompt},
 				map[string]any{"role": "user", "content": prompt},
@@ -58,7 +58,7 @@ func rupaParseDecision(raw string) rupaDecision {
 	return rupaDecision{Action: "reply", Text: strings.TrimSpace(s)}
 }
 
-func rupaSummarizeMemories(facts []string) (string, error) {
+func rupaSummarizeMemories(ctx context.Context, facts []string) (string, error) {
 	if len(facts) == 0 {
 		return "", nil
 	}
@@ -66,7 +66,7 @@ func rupaSummarizeMemories(facts []string) (string, error) {
 	if !llmAvailable() {
 		return strings.Join(facts[:minInt(len(facts), 3)], " | "), nil
 	}
-	return rupaLLM(prompt)
+	return rupaLLM(ctx, prompt)
 }
 
 func rupaOwnerJIDs() []string { return wagoOwnerNumbers() }

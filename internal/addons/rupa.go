@@ -398,7 +398,9 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	}
 	author := msg.Info.Sender.String()
 	liked := false
-	if decision, err := rupaLLM(fmt.Sprintf(rupaGetConfig().StatusLikePrompt, author, summary)); err == nil {
+	llmCtx, llmCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer llmCancel()
+	if decision, err := rupaLLM(llmCtx, fmt.Sprintf(rupaGetConfig().StatusLikePrompt, author, summary)); err == nil {
 		liked = strings.Contains(strings.ToLower(decision), "\"like\":true")
 	}
 	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,?,?,?)`,
@@ -413,8 +415,8 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 }
 
 var (
-	rupaDecide = func(prompt string) (rupaDecision, error) {
-		raw, err := rupaLLM(prompt)
+	rupaDecide = func(ctx context.Context, prompt string) (rupaDecision, error) {
+		raw, err := rupaLLM(ctx, prompt)
 		return rupaParseDecision(raw), err
 	}
 	rupaBubbleDelay = 900 * time.Millisecond
@@ -458,7 +460,7 @@ Decide si respondes. Devuelve SOLO JSON con:
 		p.Chat.String(), perspective, jid, jid, name, affinity, interactions, opinion, owner, rupaOwnerName(),
 		strings.Join(memories, " | "), strings.Join(stickers, " | "), rupaGetConfig().System1Rules, strings.Join(p.Lines, "\n- "))
 
-	decision, err := rupaDecide(prompt)
+	decision, err := rupaDecide(runCtx, prompt)
 	if err != nil {
 		return
 	}
@@ -477,7 +479,7 @@ Decide si respondes. Devuelve SOLO JSON con:
 	for iter := 0; iter < 3 && decision.Action != "ignore" && decision.Search != ""; iter++ {
 		found := rupaSearchMemories(db, decision.Search, jid, 5)
 		prompt += "\nHERRAMIENTA buscar_historial: " + strings.Join(found, " | ")
-		decision, err = rupaDecide(prompt)
+		decision, err = rupaDecide(runCtx, prompt)
 		if err != nil {
 			return
 		}

@@ -1,6 +1,7 @@
 package addons
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io/fs"
@@ -37,7 +38,9 @@ func rupaUsage(db *sql.DB) (int64, int64, int64) {
 	return dbBytes, stickerBytes, dbBytes + stickerBytes
 }
 
-func rupaNeedPrune(total int64) bool { return total >= rupaPruneStart || total > rupaHardCap }
+func rupaNeedPrune(total int64) bool {
+	return total >= rupaPruneStart.Load() || total > rupaHardCap.Load()
+}
 
 // rupaPrune mantiene el conjunto por debajo del techo duro.
 func rupaPrune(db *sql.DB, force bool) (int64, error) {
@@ -72,7 +75,7 @@ func rupaPrune(db *sql.DB, force bool) (int64, error) {
 			for _, it := range items {
 				facts = append(facts, it.fact)
 			}
-			if summary, e := rupaSummarizeMemories(facts); e == nil && summary != "" {
+			if summary, e := rupaSummarizeMemories(context.Background(), facts); e == nil && summary != "" {
 				rupaAddMemory(db, "", "", summary, 6, nil)
 			}
 			for _, it := range items {
@@ -82,16 +85,16 @@ func rupaPrune(db *sql.DB, force bool) (int64, error) {
 	}
 
 	dbBytes, stickerBytes, total = rupaUsage(db)
-	if total > rupaPruneStop {
+	if total > rupaPruneStop.Load() {
 		_, _ = db.Exec(`DELETE FROM rupa_memories WHERE id IN (
 			SELECT id FROM rupa_memories ORDER BY importance ASC, created ASC LIMIT 200)`)
 	}
-	if total > rupaPruneStop {
-		rupaEvictStickers(db, rupaStickersDir(), rupaPruneStop-dbBytes)
+	if total > rupaPruneStop.Load() {
+		rupaEvictStickers(db, rupaStickersDir(), rupaPruneStop.Load()-dbBytes)
 	}
 	_, _ = db.Exec(`VACUUM`)
 	dbBytes, stickerBytes, total = rupaUsage(db)
-	if total > rupaHardCap {
+	if total > rupaHardCap.Load() {
 		return total, fmt.Errorf("rupa supera el techo de %d MB tras la poda: %d", rupaGetConfig().Tuning.HardLimitMB, total)
 	}
 	return total, nil

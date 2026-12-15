@@ -32,10 +32,11 @@ type rupaConfig struct {
 }
 
 var (
-	rupaConfigMu   sync.Mutex
-	rupaConfigData rupaConfig
-	rupaConfigMod  time.Time
-	rupaConfigPath = func() string { return core.DataPath("rupa_config.json") }
+	rupaConfigMu         sync.Mutex
+	rupaConfigData       rupaConfig
+	rupaConfigMod        time.Time
+	rupaConfigLastErrLog time.Time
+	rupaConfigPath       = func() string { return core.DataPath("rupa_config.json") }
 )
 
 func rupaDefaultConfig() rupaConfig {
@@ -82,9 +83,14 @@ func rupaConfigReloadLocked() {
 	}
 	var cfg rupaConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		slog.Error("[rupa] rupa_config.json inválido, se conserva la anterior", "error", err)
+		rupaConfigMod = info.ModTime()
+		if time.Since(rupaConfigLastErrLog) >= 30*time.Second {
+			rupaConfigLastErrLog = time.Now()
+			slog.Error("[rupa] rupa_config.json inválido, se conserva la anterior", "error", err)
+		}
 		return
 	}
+	rupaConfigLastErrLog = time.Time{}
 	def := rupaDefaultConfig()
 	if cfg.System1Prompt == "" {
 		cfg.System1Prompt = def.System1Prompt
@@ -131,11 +137,11 @@ func rupaConfigReloadLocked() {
 	}
 	rupaConfigData = cfg
 	rupaConfigMod = info.ModTime()
-	rupaHardCap = int64(cfg.Tuning.HardLimitMB) * 1024 * 1024
-	rupaPruneStart = int64(cfg.Tuning.SoftLimitMB) * 1024 * 1024
-	rupaPruneStop = int64(cfg.Tuning.SoftLimitMB*85/100) * 1024 * 1024
-	if rupaPruneStop <= 0 {
-		rupaPruneStop = int64(rupaPruneStopMB * 1024 * 1024)
+	rupaHardCap.Store(int64(cfg.Tuning.HardLimitMB) * 1024 * 1024)
+	rupaPruneStart.Store(int64(cfg.Tuning.SoftLimitMB) * 1024 * 1024)
+	rupaPruneStop.Store(int64(cfg.Tuning.SoftLimitMB*85/100) * 1024 * 1024)
+	if rupaPruneStop.Load() <= 0 {
+		rupaPruneStop.Store(int64(rupaPruneStopMB * 1024 * 1024))
 	}
 	rupaMaxStickers = cfg.Tuning.MaxStickers
 }
