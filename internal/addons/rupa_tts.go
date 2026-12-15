@@ -3,9 +3,11 @@ package addons
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -93,4 +95,61 @@ func rupaTTSOgg(text string) ([]byte, error) {
 		return nil, err
 	}
 	return os.ReadFile(out)
+}
+
+func rupaWaveform(ogg []byte) []byte {
+	const bars = 64
+	if len(ogg) == 0 {
+		return nil
+	}
+	dir, err := os.MkdirTemp("", "rupa_wave_")
+	if err != nil {
+		return nil
+	}
+	defer os.RemoveAll(dir)
+	in, out := filepath.Join(dir, "in.ogg"), filepath.Join(dir, "out.pcm")
+	if err := os.WriteFile(in, ogg, 0o600); err != nil {
+		return nil
+	}
+	if err := ftConvert(context.Background(), "-i", in, "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "8000", out); err != nil {
+		return nil
+	}
+	pcm, err := os.ReadFile(out)
+	if err != nil || len(pcm) < 2 {
+		return nil
+	}
+	samples := len(pcm) / 2
+	step := samples / bars
+	if step < 1 {
+		step = 1
+	}
+	values := make([]float64, 0, bars)
+	max := 0.0
+	for i := 0; i < bars; i++ {
+		start := i * step
+		end := start + step
+		if end > samples {
+			end = samples
+		}
+		sum := 0.0
+		for j := start; j < end; j++ {
+			v := int16(binary.LittleEndian.Uint16(pcm[j*2 : j*2+2]))
+			sum += float64(v) * float64(v)
+		}
+		if end > start {
+			sum /= float64(end - start)
+		}
+		rms := math.Sqrt(sum)
+		if rms > max {
+			max = rms
+		}
+		values = append(values, rms)
+	}
+	wave := make([]byte, bars)
+	for i, v := range values {
+		if max > 0 {
+			wave[i] = byte(math.Min(100, v/max*100))
+		}
+	}
+	return wave
 }

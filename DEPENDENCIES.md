@@ -288,3 +288,7 @@ generados localmente para reproducir casos sin depender de WhatsApp.
 - Voz: `OPENROUTER_API_KEY`, `RUPA_TTS_MODEL=qwen/qwen-audio-3.1-tts-flash`,
   `RUPA_TTS_VOICE=longanhuan_v3.1`, proveedor `alibaba`.
 - Desactivada por defecto en grupos y DMs; `.rupa on` (admins/dueño).
+
+## 11. Transcripción
+
+- `.tr` y Rupa usan OpenRouter `/api/v1/audio/transcriptions` con `openai/whisper-large-v3-turbo` y `OPENROUTER_API_KEY` (fallback `GROQ_API_KEY`).

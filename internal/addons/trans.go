@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -18,7 +19,7 @@ import (
 // Variables inyectables para pruebas sin red.
 var (
 	transHTTPClient  = &http.Client{Timeout: 60 * time.Second}
-	transGroqURL     = "https://api.groq.com/openai/v1/audio/transcriptions"
+	transGroqURL     = "https://openrouter.ai/api/v1/audio/transcriptions"
 	transDeepSeekURL = "https://api.deepseek.com/chat/completions"
 
 	transDownloadMedia = func(ctx *core.Context, msg *waE2E.Message) ([]byte, error) {
@@ -45,7 +46,7 @@ func transTranscribir(data []byte) (string, error) {
 	if _, err := file.Write(data); err != nil {
 		return "", err
 	}
-	if err := writer.WriteField("model", "whisper-large-v3"); err != nil {
+	if err := writer.WriteField("model", "openai/whisper-large-v3-turbo"); err != nil {
 		return "", err
 	}
 	if err := writer.WriteField("response_format", "json"); err != nil {
@@ -59,7 +60,11 @@ func transTranscribir(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+os.Getenv("GROQ_API_KEY"))
+	key := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
+	if key == "" {
+		key = strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	res, err := transHTTPClient.Do(req)

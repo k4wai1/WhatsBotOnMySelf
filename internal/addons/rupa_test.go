@@ -250,7 +250,7 @@ func TestRupaForzadoResponde(t *testing.T) {
 	rupaDecide = func(string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
-	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, Forced: true})
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, RawText: "hola", Forced: true})
 	if len(c.texts) != 1 || c.texts[0] != "hola" {
 		t.Fatalf("textos=%#v", c.texts)
 	}
@@ -427,8 +427,8 @@ func TestRupaDebounceRafaga(t *testing.T) {
 	}
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
-	rupaEnqueue(ctx, "uno", false)
-	rupaEnqueue(ctx, "dos", false)
+	rupaEnqueue(ctx, "uno", false, "uno")
+	rupaEnqueue(ctx, "dos", false, "dos")
 	var seen string
 	select {
 	case seen = <-done:
@@ -578,5 +578,20 @@ func TestRupaPresenceAudio(t *testing.T) {
 	rupaPresenceAudio(s, jid)
 	if !s.audio {
 		t.Fatal("no envió ChatPresenceMediaAudio")
+	}
+}
+
+func TestRupaForzadoNoFiltraHistorial(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
+	rupaDecide = func(string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "Que")
+	history := "[00:56] 160787184247037:35@lid (@160787184247037:35@lid) [AUDIO: \"[transcripción no disponible]\"]: Que"
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(),
+		Lines: []string{history}, RawText: "Que", Forced: true})
+	if len(c.texts) != 1 || c.texts[0] != "Que" {
+		t.Fatalf("filtró historial: %#v", c.texts)
 	}
 }

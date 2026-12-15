@@ -117,6 +117,11 @@ func (c *Context) SendVideoWithMeta(data []byte, caption string, gifPlayback boo
 
 // SendAudio sube y envía audio. ptt=true lo manda como nota de voz.
 func (c *Context) SendAudio(data []byte, mimetype string, ptt bool, seconds uint32) error {
+	return c.SendAudioWithWaveform(data, mimetype, ptt, seconds, nil)
+}
+
+// SendAudioWithWaveform permite adjuntar la waveform WhatsApp de una nota de voz.
+func (c *Context) SendAudioWithWaveform(data []byte, mimetype string, ptt bool, seconds uint32, waveform []byte) error {
 	if len(data) == 0 {
 		return fmt.Errorf("audio vacío")
 	}
@@ -137,6 +142,7 @@ func (c *Context) SendAudio(data []byte, mimetype string, ptt bool, seconds uint
 		DirectPath:    proto.String(resp.DirectPath),
 		PTT:           proto.Bool(ptt),
 		Seconds:       proto.Uint32(seconds),
+		Waveform:      waveform,
 	}}
 	return c.SendMessage(msg)
 }

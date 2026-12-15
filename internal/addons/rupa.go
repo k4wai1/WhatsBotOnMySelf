@@ -33,6 +33,7 @@ type rupaPending struct {
 	Chat     types.JID
 	Sender   types.JID
 	Lines    []string
+	RawText  string
 	Forced   bool
 	Reaction string
 	Timer    *time.Timer
@@ -181,7 +182,7 @@ func (Rupa) Handle(ctx *core.Context) error {
 		}
 		return ctx.SendText(rupaHelp(ctx))
 	}
-	rupaEnqueue(ctx, raw, true)
+	rupaEnqueue(ctx, raw, true, raw)
 	return nil
 }
 
@@ -231,7 +232,7 @@ func rupaCurrentStore() *store.Store {
 	return rupaStore
 }
 
-func rupaEnqueue(ctx *core.Context, line string, forced bool) {
+func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
 	chat := ctx.ChatJID().String()
 	sender := ctx.SenderJID().String()
 	key := chat + "|" + sender
@@ -242,6 +243,9 @@ func rupaEnqueue(ctx *core.Context, line string, forced bool) {
 		rupaPendingM[key] = p
 	}
 	p.Forced = p.Forced || forced
+	if rawText != "" {
+		p.RawText = rawText
+	}
 	if line != "" {
 		p.Lines = append(p.Lines, line)
 		if len(p.Lines) > 20 {
@@ -334,7 +338,7 @@ func rupaObserve(evt any) {
 	if stickerBytes != nil && enabled {
 		rupaCacheStickerCandidate(msg.Info.Chat.String(), stickerBytes)
 	}
-	rupaEnqueue(ctx, line, mentioned)
+	rupaEnqueue(ctx, line, mentioned, text)
 
 }
 
@@ -431,7 +435,10 @@ Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hab
 		if p.Forced && decision.Action != "reply" {
 			decision.Action = "reply"
 			if decision.Text == "" && len(decision.Bubbles) == 0 {
-				decision.Text = strings.Join(p.Lines, " ")
+				decision.Text = strings.TrimSpace(p.RawText)
+				if decision.Text == "" {
+					decision.Text = "Sí, dime."
+				}
 			}
 		}
 	}
@@ -484,7 +491,7 @@ Regla: si no hay afinidad/cercanía o el tema no aporta, action="ignore". Si hab
 				if time.Since(voiceStart) < 3*time.Second {
 					time.Sleep(3*time.Second - time.Since(voiceStart))
 				}
-				_ = ctx.SendAudio(ogg, "audio/ogg; codecs=opus", true, uint32(len(ogg)/12000)+1)
+				_ = ctx.SendAudioWithWaveform(ogg, "audio/ogg; codecs=opus", true, uint32(len(ogg)/12000)+1, rupaWaveform(ogg))
 				<-rupaTTSSem
 				return
 			}

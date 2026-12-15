@@ -65,7 +65,18 @@ func rupaUnwrapMessage(msg *waE2E.Message) *waE2E.Message {
 }
 
 func rupaAuthorLabel(ctx *core.Context, jid string) string {
-	name := jid
+	if ctx == nil {
+		return "(" + jid + ")"
+	}
+	real := jid
+	if ctx != nil && ctx.Store != nil && strings.HasSuffix(jid, "@lid") {
+		if c, ok := ctx.Store.Get(jid); ok {
+			if pn, ok := c["pn"].(string); ok && pn != "" {
+				real = pn + "@s.whatsapp.net"
+			}
+		}
+	}
+	name := real
 	if st := ctx.Store; st != nil {
 		if c, ok := st.Get(jid); ok {
 			for _, k := range []string{"verifiedName", "name", "notify"} {
@@ -76,7 +87,7 @@ func rupaAuthorLabel(ctx *core.Context, jid string) string {
 			}
 		}
 	}
-	return name + " (@" + jid + ")"
+	return name + " (@" + real + ")"
 }
 
 func rupaStamp(t time.Time) string {
