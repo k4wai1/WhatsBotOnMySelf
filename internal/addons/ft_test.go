@@ -207,6 +207,12 @@ func TestFtStickerConAudioDevuelveVideo(t *testing.T) {
 	}
 	ftRun = func(_ context.Context, args ...string) error {
 		out := args[len(args)-1]
+		if !strings.Contains(strings.Join(args, " "), "f_%04d.png") {
+			t.Fatalf("el audio debe ensamblarse desde frames PNG: %#v", args)
+		}
+		if strings.Contains(strings.Join(args, " "), "ft_in_") {
+			t.Fatalf("no se debe pasar el WebP animado directo a ffmpeg: %#v", args)
+		}
 		return os.WriteFile(out, []byte("mp4"), 0o600)
 	}
 	sticker := &waE2E.StickerMessage{

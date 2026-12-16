@@ -206,9 +206,15 @@ func (f Ft) Handle(ctx *core.Context) error {
 		if err := os.WriteFile(audioPath, ogg, 0o600); err != nil {
 			return ftFail(ctx, err)
 		}
+		framesDir := filepath.Join(cacheDir, fmt.Sprintf("ft_frames_%d", id))
+		files = append(files, framesDir)
+		if err := ftDecodeFrames(inPath, framesDir); err != nil {
+			return ftFail(ctx, err)
+		}
+		pattern := filepath.Join(framesDir, "f_%04d.png")
 		videoPath := filepath.Join(cacheDir, fmt.Sprintf("ft_video_%d.mp4", id))
 		files = append(files, videoPath)
-		args := []string{"-i", inPath, "-i", audioPath,
+		args := []string{"-framerate", "12", "-i", pattern, "-i", audioPath,
 			"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
 			"-c:a", "aac", "-shortest", "-movflags", "+faststart", videoPath}
 		if err := ftConvert(context.Background(), args...); err != nil {

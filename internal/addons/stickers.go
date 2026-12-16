@@ -294,7 +294,8 @@ func stickersExtract(ctx *core.Context) (data []byte, mimetype string, isAnimate
 		m := ctx.Message.Message
 		if m.GetImageMessage() != nil || m.GetVideoMessage() != nil || m.GetDocumentMessage() != nil || m.GetStickerMessage() != nil {
 			data, mimetype, err = stickersDownloadCurrent(ctx)
-			isAnimatedSticker = m.GetStickerMessage().GetIsAnimated()
+			isAnimatedSticker = m.GetStickerMessage().GetIsAnimated() ||
+				(strings.Contains(mimetype, "webp") && saWebPIsAnimated(data))
 			return
 		}
 	}
@@ -309,7 +310,8 @@ func stickersExtract(ctx *core.Context) (data []byte, mimetype string, isAnimate
 	if err != nil {
 		return nil, "", false, err
 	}
-	isAnimatedSticker = quoted.GetStickerMessage().GetIsAnimated()
+	isAnimatedSticker = quoted.GetStickerMessage().GetIsAnimated() ||
+		(strings.Contains(mimetype, "webp") && saWebPIsAnimated(data))
 	return data, mimetype, isAnimatedSticker, nil
 }
 

@@ -9,6 +9,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+
+	"whatsbot-go/internal/core"
 )
 
 func TestStickersCommands(t *testing.T) {
@@ -283,5 +289,32 @@ func TestStickerDecodeWebPFramesReal(t *testing.T) {
 	frames, err := filepath.Glob(filepath.Join(raw, "f_*.png"))
 	if err != nil || len(frames) < 2 {
 		t.Fatalf("frames=%v err=%v", frames, err)
+	}
+}
+
+func TestStickersWebPAnimadoCitadoComoDocumento(t *testing.T) {
+	prev := stickersDownloadQuoted
+	stickersDownloadQuoted = func(*core.Context) ([]byte, string, error) {
+		data := make([]byte, 128)
+		copy(data, []byte("RIFF"))
+		copy(data[8:], []byte("WEBP"))
+		copy(data[20:], []byte("ANMF"))
+		return data, "image/webp", nil
+	}
+	defer func() { stickersDownloadQuoted = prev }()
+
+	ctx := &core.Context{Message: &events.Message{Message: &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{ContextInfo: &waE2E.ContextInfo{
+			QuotedMessage: &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+				Mimetype: proto.String("image/webp"),
+			}},
+		}},
+	}}}
+	_, mimetype, animated, err := stickersExtract(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !animated || mimetype != "image/webp" {
+		t.Fatalf("webp animado citado: animated=%v mimetype=%q", animated, mimetype)
 	}
 }
