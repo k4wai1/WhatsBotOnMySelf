@@ -34,6 +34,9 @@ var (
 	resumeGroqURL     = "https://api.groq.com/openai/v1/audio/transcriptions"
 	resumeDeepSeekURL = "https://api.deepseek.com/chat/completions"
 	resumeRunCmd      = resumeRunCommand
+	// Groq aplica cuotas diarias por modelo: si el principal agota RPD,
+	// se reintenta con el turbo que tiene ventana propia.
+	resumeGroqModels = []string{"whisper-large-v3", "whisper-large-v3-turbo"}
 )
 
 // resumeDownload es inyectable para pruebas sin conexión de WhatsApp.
@@ -138,50 +141,75 @@ func (Resume) Handle(ctx *core.Context) error {
 }
 
 func resumeTranscribe(audio []byte, filename string) (string, error) {
+	models := resumeGroqModels
+	if len(models) == 0 {
+		models = []string{"whisper-large-v3"}
+	}
+	var lastErr error
+	for _, model := range models {
+		text, status, err := resumeTranscribeModel(audio, filename, model)
+		if err == nil {
+			return text, nil
+		}
+		lastErr = err
+		// Solo se rota de modelo ante cuota agotada o fallo del servidor.
+		if status != http.StatusTooManyRequests && status < 500 {
+			return "", err
+		}
+	}
+	return "", lastErr
+}
+
+func resumeTranscribeModel(audio []byte, filename, model string) (string, int, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 
 	part, err := writer.CreateFormFile("file", filename)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if _, err := part.Write(audio); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	if err := writer.WriteField("model", "whisper-large-v3"); err != nil {
-		return "", err
+	if err := writer.WriteField("model", model); err != nil {
+		return "", 0, err
 	}
 	if err := writer.WriteField("response_format", "json"); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if err := writer.Close(); err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	req, err := http.NewRequest(http.MethodPost, resumeGroqURL, &body)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+os.Getenv("GROQ_API_KEY"))
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(os.Getenv("GROQ_API_KEY")))
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	resp, err := resumeHTTP.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("Error en Groq: %s", http.StatusText(resp.StatusCode))
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		msg := strings.TrimSpace(string(detail))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return "", resp.StatusCode, fmt.Errorf("Error en Groq (%s): %s", model, msg)
 	}
 
 	var data struct {
 		Text string `json:"text"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return "", err
+		return "", resp.StatusCode, err
 	}
-	return data.Text, nil
+	return data.Text, resp.StatusCode, nil
 }
 
 func resumeSummarize(transcription, userPrompt string) (string, error) {

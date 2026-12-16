@@ -100,6 +100,44 @@ func TestResumeFlujoAudio(t *testing.T) {
 	}
 }
 
+func TestResumeFallbackModeloEn429(t *testing.T) {
+	var models []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("multipart inválido: %v", err)
+		}
+		model := r.FormValue("model")
+		models = append(models, model)
+		if model == "whisper-large-v3" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "texto turbo"})
+	}))
+	defer srv.Close()
+
+	prevHTTP, prevGroq, prevModels := resumeHTTP, resumeGroqURL, resumeGroqModels
+	resumeHTTP = srv.Client()
+	resumeGroqURL = srv.URL + "/openai/v1/audio/transcriptions"
+	resumeGroqModels = []string{"whisper-large-v3", "whisper-large-v3-turbo"}
+	t.Cleanup(func() {
+		resumeHTTP, resumeGroqURL, resumeGroqModels = prevHTTP, prevGroq, prevModels
+	})
+
+	text, err := resumeTranscribe([]byte("OggS audio"), "audio.ogg")
+	if err != nil {
+		t.Fatalf("resumeTranscribe error: %v", err)
+	}
+	if text != "texto turbo" {
+		t.Fatalf("texto=%q", text)
+	}
+	if len(models) != 2 || models[0] != "whisper-large-v3" || models[1] != "whisper-large-v3-turbo" {
+		t.Fatalf("modelos probados=%#v", models)
+	}
+}
+
 func TestResumeFallaTranscripcion(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
