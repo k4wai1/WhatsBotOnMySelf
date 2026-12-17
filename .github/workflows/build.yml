@@ -1,0 +1,28 @@
+name: Build whatsbot
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build static binary
+        run: |
+          CGO_ENABLED=0 go build -ldflags="-s -w" -o whatsbot ./cmd/bot
+          ls -l whatsbot
+          sha256sum whatsbot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whatsbot-linux-amd64
+          path: whatsbot
