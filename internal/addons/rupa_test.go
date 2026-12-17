@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	wmstore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -1103,5 +1105,728 @@ func TestRupaSticker61Conserva60(t *testing.T) {
 	}
 	if _, err := os.Stat(first); !os.IsNotExist(err) {
 		t.Fatalf("el sticker más antiguo no fue eliminado: %s", first)
+	}
+}
+
+func rupaTestClient(t *testing.T, pn, lid string) *whatsmeow.Client {
+	t.Helper()
+	dev := &wmstore.Device{}
+	if pn != "" {
+		dev.ID = &types.JID{User: pn, Server: types.DefaultUserServer}
+	}
+	if lid != "" {
+		dev.LID = types.JID{User: lid, Server: types.HiddenUserServer}
+	}
+	return &whatsmeow.Client{Store: dev}
+}
+
+func rupaResetObserveForTest(t *testing.T) {
+	t.Helper()
+	rupaMu.Lock()
+	prevPending, prevRuns, prevRunIDs := rupaPendingM, rupaRuns, rupaRunIDs
+	for _, p := range rupaPendingM {
+		if p.Timer != nil {
+			p.Timer.Stop()
+		}
+	}
+	rupaPendingM = map[string]*rupaPending{}
+	rupaRuns = map[string]context.CancelFunc{}
+	rupaRunIDs = map[string]uint64{}
+	rupaMu.Unlock()
+	rupaHistoryMu.Lock()
+	prevHistory := rupaHistory
+	rupaHistory = map[string][]rupaHistoryEntry{}
+	rupaHistoryMu.Unlock()
+	t.Cleanup(func() {
+		rupaMu.Lock()
+		for _, p := range rupaPendingM {
+			if p.Timer != nil {
+				p.Timer.Stop()
+			}
+		}
+		rupaPendingM, rupaRuns, rupaRunIDs = prevPending, prevRuns, prevRunIDs
+		rupaMu.Unlock()
+		rupaHistoryMu.Lock()
+		rupaHistory = prevHistory
+		rupaHistoryMu.Unlock()
+	})
+}
+
+func rupaTestClearObserveState() {
+	rupaMu.Lock()
+	for _, p := range rupaPendingM {
+		if p.Timer != nil {
+			p.Timer.Stop()
+		}
+	}
+	rupaPendingM = map[string]*rupaPending{}
+	rupaRuns = map[string]context.CancelFunc{}
+	rupaRunIDs = map[string]uint64{}
+	rupaMu.Unlock()
+	rupaHistoryMu.Lock()
+	rupaHistory = map[string][]rupaHistoryEntry{}
+	rupaHistoryMu.Unlock()
+}
+
+func rupaTestPending(t *testing.T) map[string]*rupaPending {
+	t.Helper()
+	rupaMu.Lock()
+	defer rupaMu.Unlock()
+	out := make(map[string]*rupaPending, len(rupaPendingM))
+	for k, v := range rupaPendingM {
+		out[k] = v
+	}
+	return out
+}
+
+func rupaTestHistoryEntries(t *testing.T, chat string) int {
+	t.Helper()
+	rupaHistoryMu.Lock()
+	defer rupaHistoryMu.Unlock()
+	return len(rupaHistory[chat])
+}
+
+func freezeRupaDebounce(t *testing.T) {
+	t.Helper()
+	prev := rupaConfigData.Tuning.DebounceSeconds
+	rupaConfigData.Tuning.DebounceSeconds = 5
+	t.Cleanup(func() { rupaConfigData.Tuning.DebounceSeconds = prev })
+}
+
+func TestRupaPromptS1OrdenUsuarioYDueno(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	freezeRupaDebounce(t)
+
+	prevDecide := rupaDecide
+	prevRules := rupaConfigData.System1Rules
+	rupaConfigData.System1Rules = "REGLA_UNICA_FASE1"
+	t.Cleanup(func() {
+		rupaDecide = prevDecide
+		rupaConfigData.System1Rules = prevRules
+	})
+
+	jid := "584333333333@s.whatsapp.net"
+	_ = rupaSetSetting(db, "dms", true)
+	rupaTouchUser(db, jid, "AliasVisible", 0)
+	var prompt string
+	rupaDecide = func(_ context.Context, p string) (rupaDecision, error) {
+		prompt = p
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	chat, _ := types.ParseJID("1205@g.us")
+	c := &rupaCapture{}
+	ctx := &core.Context{
+		Command: "rupa",
+		Message: &events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: types.NewJID("584333333333", types.DefaultUserServer)}},
+			Message: &waE2E.Message{Conversation: proto.String("hola")},
+		},
+		SendHook:  func(m *waE2E.Message) error { c.texts = append(c.texts, messageText(m)); return nil },
+		ReactHook: func(string) error { return nil },
+	}
+	line := "[12:00] AliasVisible (@" + jid + "): linea-fase1"
+	rupaRespond(ctx, &rupaPending{Chat: chat, Sender: ctx.SenderJID(), Lines: []string{line}})
+
+	if !strings.Contains(prompt, "MENSAJES RECIENTES:\n- "+line) {
+		t.Fatalf("MENSAJES RECIENTES no recibió las líneas reales:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "MENSAJES RECIENTES:\n- REGLA_UNICA_FASE1") {
+		t.Fatalf("System1Rules quedó en MENSAJES RECIENTES:\n%s", prompt)
+	}
+	start := strings.Index(prompt, "MENSAJES RECIENTES:")
+	end := strings.Index(prompt, "Decide si respondes.")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("bloques del prompt no encontrados:\n%s", prompt)
+	}
+	if strings.Contains(prompt[start:end], "REGLA_UNICA_FASE1") {
+		t.Fatalf("System1Rules apareció dentro del bloque de mensajes:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "USUARIO: AliasVisible (jid real: "+jid+", nombre: AliasVisible") {
+		t.Fatalf("USUARIO no muestra el alias:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "USUARIO: "+jid+" (jid real: "+jid) {
+		t.Fatalf("USUARIO sigue mostrando el jid repetido:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "RUPA_OWNER_NAME=") {
+		t.Fatalf("el prompt conserva la etiqueta falsa RUPA_OWNER_NAME=:\n%s", prompt)
+	}
+	rulesAt := strings.Index(prompt, "REGLA_UNICA_FASE1")
+	afterTools := strings.Index(prompt, "Máximo 3 herramientas por turno.")
+	if rulesAt < 0 || afterTools < 0 || rulesAt <= afterTools {
+		t.Fatalf("System1Rules no quedó al final del bloque de instrucciones:\n%s", prompt)
+	}
+
+	// Fallback a jid cuando el usuario no tiene nombre.
+	jid2 := "584444444444@s.whatsapp.net"
+	prompt = ""
+	rupaRespond(&core.Context{
+		Command: "rupa",
+		Message: &events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: types.NewJID("584444444444", types.DefaultUserServer)}},
+			Message: &waE2E.Message{Conversation: proto.String("hola")},
+		},
+	}, &rupaPending{Chat: chat, Sender: types.NewJID("584444444444", types.DefaultUserServer), Lines: []string{"linea-sin-nombre"}})
+	if !strings.Contains(prompt, "USUARIO: "+jid2+" (jid real: "+jid2+", nombre: "+jid2) {
+		t.Fatalf("fallback a jid no aplicado:\n%s", prompt)
+	}
+}
+
+func TestRupaPromptProactivoUsuario(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	rupaProactiveReset()
+	t.Cleanup(rupaProactiveReset)
+	freezeRupaDebounce(t)
+
+	prevDecide := rupaDecide
+	prevCfg := rupaConfigData
+	rupaConfigData.ProactiveEnabled = true
+	rupaConfigData.ProactiveCooldownMinutes = 180
+	rupaConfigData.ProactiveMinAffinity = 25
+	rupaConfigData.Tuning.VoiceReplyProbability = 0
+	t.Cleanup(func() {
+		rupaDecide = prevDecide
+		rupaConfigData = prevCfg
+	})
+
+	_ = rupaSetSetting(db, "dms", true)
+	jid := "584555555555@s.whatsapp.net"
+	rupaTouchUser(db, jid, "AliasProactivo", 30)
+	now := time.Now()
+	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
+		jid, "ESTADO_PROACTIVO", now.Add(-time.Minute).UnixMilli(), now.Add(time.Hour).UnixMilli())
+
+	var seen string
+	rupaDecide = func(_ context.Context, p string) (rupaDecision, error) {
+		seen = p
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	rupaProactiveTickAt(db, now)
+	if !strings.Contains(seen, "USUARIO: AliasProactivo (jid real: "+jid+", nombre: AliasProactivo") {
+		t.Fatalf("prompt proactivo no muestra alias:\n%s", seen)
+	}
+	if strings.Contains(seen, "USUARIO: "+jid+" (jid real: "+jid) {
+		t.Fatalf("prompt proactivo repite jid:\n%s", seen)
+	}
+
+	sig := rupaProactiveSignal{Chat: types.NewJID("584555555555", types.DefaultUserServer), JID: jid, Lines: []string{"hola"}, Kind: "estado"}
+	prompt := rupaProactivePrompt(db, sig, jid, "", "", 0, 0)
+	if !strings.Contains(prompt, "USUARIO: "+jid+" (jid real: "+jid+", nombre: "+jid) {
+		t.Fatalf("prompt proactivo sin fallback a jid:\n%s", prompt)
+	}
+}
+
+func TestRupaIsDMChatYFiltrosProactivos(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	_ = rupaSetSetting(db, "dms", true)
+
+	cases := []struct {
+		name          string
+		chat          types.JID
+		wantDM        bool
+		wantProactive bool
+	}{
+		{"dm_pn", types.NewJID("580000000001", types.DefaultUserServer), true, true},
+		{"dm_lid", types.NewJID("580000000002", types.HiddenUserServer), true, true},
+		{"newsletter", types.NewJID("123456", "newsletter"), false, false},
+		{"broadcast_list", types.NewJID("123456", "broadcast"), false, false},
+		{"status", types.StatusBroadcastJID, false, false},
+		{"grupo_desactivado", types.NewJID("1205", types.GroupServer), false, false},
+	}
+	for _, tc := range cases {
+		if got := rupaIsDMChat(tc.chat); got != tc.wantDM {
+			t.Fatalf("%s: rupaIsDMChat=%v, espere %v", tc.name, got, tc.wantDM)
+		}
+		if got := rupaProactiveChatEnabled(db, tc.chat); got != tc.wantProactive {
+			t.Fatalf("%s: rupaProactiveChatEnabled=%v, espere %v", tc.name, got, tc.wantProactive)
+		}
+	}
+	_ = rupaSetChat(db, "1205@g.us", true)
+	if !rupaProactiveChatEnabled(db, types.NewJID("1205", types.GroupServer)) {
+		t.Fatal("grupo habilitado debía aceptarse en proactivo")
+	}
+}
+
+func TestRupaObserveFiltrosEntradaFase1(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	freezeRupaDebounce(t)
+
+	prevClient := rupaClient
+	rupaClient = rupaTestClient(t, "580000000001", "580000000002")
+	t.Cleanup(func() { rupaClient = prevClient })
+	prevDownload, prevVision := rupaDownloadSubFn, rupaVision
+	downloads, visions := 0, 0
+	rupaDownloadSubFn = func(*core.Context, *waE2E.Message) ([]byte, error) {
+		downloads++
+		return []byte("media"), nil
+	}
+	rupaVision = func(string, string) (string, error) {
+		visions++
+		return "vision", nil
+	}
+	t.Cleanup(func() {
+		rupaDownloadSubFn = prevDownload
+		rupaVision = prevVision
+	})
+	t.Setenv("LLM_BASE_URL", "http://127.0.0.1")
+	t.Setenv("LLM_API_KEY", "test-key")
+	_ = rupaSetSetting(db, "dms", true)
+	_ = rupaSetSetting(db, "status", false)
+
+	prevRouter := core.DefaultRouter().Prefixes
+	core.DefaultRouter().Prefixes = func() []string { return []string{"."} }
+	t.Cleanup(func() { core.DefaultRouter().Prefixes = prevRouter })
+
+	sender := types.NewJID("580000000003", types.DefaultUserServer)
+	dm := types.NewJID("580000000004", types.DefaultUserServer)
+	dmLID := types.NewJID("580000000005", types.HiddenUserServer)
+	newsletter := types.NewJID("123456", "newsletter")
+	group, _ := types.ParseJID("1205@g.us")
+
+	assertIgnored := func(name string, msg *events.Message, chat string) {
+		t.Helper()
+		rupaTestClearObserveState()
+		downloads, visions = 0, 0
+		rupaObserve(msg)
+		if got := len(rupaTestPending(t)); got != 0 {
+			t.Fatalf("%s: quedó %d pendiente(s)", name, got)
+		}
+		if got := rupaTestHistoryEntries(t, chat); got != 0 {
+			t.Fatalf("%s: historial=%d", name, got)
+		}
+		if downloads != 0 || visions != 0 {
+			t.Fatalf("%s: descargas=%d vision=%d, debía ser 0/0", name, downloads, visions)
+		}
+	}
+
+	// @newsletter aunque dms=true.
+	assertIgnored("newsletter", &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: newsletter, Sender: dm}, ID: "N1"},
+		Message: &waE2E.Message{Conversation: proto.String("hola newsletter")},
+	}, newsletter.String())
+
+	// status@broadcast con status=false.
+	assertIgnored("status_off", &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: types.StatusBroadcastJID, Sender: dm}, ID: "S1"},
+		Message: &waE2E.Message{Conversation: proto.String("estado")},
+	}, types.StatusBroadcastJID.String())
+
+	// Mensaje propio.
+	assertIgnored("from_me", &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm, IsFromMe: true}, ID: "M1"},
+		Message: &waE2E.Message{Conversation: proto.String("propio")},
+	}, dm.String())
+
+	// view_once por flag directo.
+	img := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		Mimetype: proto.String("image/jpeg"), Caption: proto.String("foto"),
+	}}
+	assertIgnored("view_once_flag", &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "V1"},
+		Message: img, IsViewOnce: true,
+	}, dm.String())
+
+	// view_once por wrapper.
+	assertIgnored("view_once_wrapper", &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "V2"},
+		Message: &waE2E.Message{ViewOnceMessage: &waE2E.FutureProofMessage{Message: img}},
+	}, dm.String())
+
+	// view_once V2Extension.
+	assertIgnored("view_once_v2_ext", &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "V3"},
+		Message: &waE2E.Message{ViewOnceMessageV2Extension: &waE2E.FutureProofMessage{Message: img}},
+	}, dm.String())
+
+	// view_once por flag en el media envuelto.
+	assertIgnored("view_once_media_flag", &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "V4"},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			ViewOnce: proto.Bool(true), Mimetype: proto.String("image/jpeg"),
+		}},
+	}, dm.String())
+
+	// IsEdit directo.
+	assertIgnored("is_edit", &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "E1"},
+		Message: &waE2E.Message{Conversation: proto.String("editado")}, IsEdit: true,
+	}, dm.String())
+
+	// Wrapper EditedMessage.
+	assertIgnored("edited_wrapper", &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "E2"},
+		Message: &waE2E.Message{EditedMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{Conversation: proto.String("editado wrapper")},
+		}},
+	}, dm.String())
+
+	// Imagen con caption que empieza por prefijo de comando.
+	assertIgnored("caption_comando", &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "C1"},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Mimetype: proto.String("image/jpeg"), Caption: proto.String(".st"),
+		}},
+	}, dm.String())
+
+	// DM válido PN y LID aceptados con dms=true.
+	for _, tc := range []struct {
+		name string
+		chat types.JID
+	}{{"dm_pn", dm}, {"dm_lid", dmLID}} {
+		rupaTestClearObserveState()
+		rupaObserve(&events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: tc.chat, Sender: sender}, ID: "D-" + tc.name},
+			Message: &waE2E.Message{Conversation: proto.String("hola dm")},
+		})
+		if got := len(rupaTestPending(t)); got != 1 {
+			t.Fatalf("%s: pendientes=%d, espere 1", tc.name, got)
+		}
+		if got := rupaTestHistoryEntries(t, tc.chat.String()); got != 1 {
+			t.Fatalf("%s: historial=%d, espere 1", tc.name, got)
+		}
+	}
+	// Grupo desactivado sin mención sigue ignorado.
+	rupaTestClearObserveState()
+	downloads, visions = 0, 0
+	rupaObserve(&events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: dm}, ID: "G1"},
+		Message: &waE2E.Message{Conversation: proto.String("hola grupo")},
+	})
+	if got := len(rupaTestPending(t)); got != 0 {
+		t.Fatalf("grupo off sin mención: pendientes=%d", got)
+	}
+}
+
+func TestRupaMencionesContextoMultimedia(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	freezeRupaDebounce(t)
+
+	prevClient := rupaClient
+	rupaClient = rupaTestClient(t, "580000000001", "580000000002")
+	t.Cleanup(func() { rupaClient = prevClient })
+	prevDownload, prevVision := rupaDownloadSubFn, rupaVision
+	prevHasAudio, prevExtract, prevTrans := rupaVideoHasAudioFn, rupaExtractAudioFn, rupaTranscribeFn
+	downloads, visions := 0, 0
+	rupaDownloadSubFn = func(*core.Context, *waE2E.Message) ([]byte, error) {
+		downloads++
+		return []byte("media"), nil
+	}
+	rupaVision = func(string, string) (string, error) {
+		visions++
+		return "desc", nil
+	}
+	rupaVideoHasAudioFn = func(string) bool { return false }
+	rupaExtractAudioFn = prevExtract
+	rupaTranscribeFn = prevTrans
+	t.Cleanup(func() {
+		rupaDownloadSubFn, rupaVision = prevDownload, prevVision
+		rupaVideoHasAudioFn, rupaExtractAudioFn, rupaTranscribeFn = prevHasAudio, prevExtract, prevTrans
+	})
+	t.Setenv("LLM_BASE_URL", "http://127.0.0.1")
+	t.Setenv("LLM_API_KEY", "test-key")
+
+	_ = rupaSetSetting(db, "dms", true)
+	_ = rupaSetSetting(db, "status", false)
+	group, _ := types.ParseJID("1205@g.us")
+	sender := types.NewJID("580000000003", types.DefaultUserServer)
+
+	// Helper directo: MentionedJID PN y LID; Participant en Image/Video.
+	extPN := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        proto.String("hola"),
+		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"580000000001@s.whatsapp.net"}},
+	}}
+	if !rupaMessageMentionsBot(extPN, "hola") {
+		t.Fatal("no detectó mención MentionedJID PN")
+	}
+	extLID := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        proto.String("hola"),
+		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"580000000002@lid"}},
+	}}
+	if !rupaMessageMentionsBot(extLID, "hola") {
+		t.Fatal("no detectó mención MentionedJID LID")
+	}
+	imgMention := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		Mimetype: proto.String("image/jpeg"),
+		ContextInfo: &waE2E.ContextInfo{
+			Participant: proto.String("580000000002@lid"),
+		},
+	}}
+	if !rupaMessageMentionsBot(imgMention, "") {
+		t.Fatal("no detectó mención Participant en ImageMessage")
+	}
+	vidMention := &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+		Mimetype: proto.String("video/mp4"),
+		ContextInfo: &waE2E.ContextInfo{
+			MentionedJID: []string{"580000000001@s.whatsapp.net"},
+		},
+	}}
+	if !rupaMessageMentionsBot(vidMention, "") {
+		t.Fatal("no detectó mención MentionedJID en VideoMessage")
+	}
+
+	prevDecide := rupaDecide
+	decideCh := make(chan string, 16)
+	rupaDecide = func(_ context.Context, p string) (rupaDecision, error) {
+		decideCh <- p
+		// "tool" evita que forceReply convierta la mención en un envío real
+		// contra el cliente falso del test; rupaDeliver retorna sin enviar.
+		return rupaDecision{Action: "tool", ToolName: "desconocida"}, nil
+	}
+	t.Cleanup(func() { rupaDecide = prevDecide })
+
+	waitDecide := func() string {
+		t.Helper()
+		select {
+		case p := <-decideCh:
+			return p
+		case <-time.After(2 * time.Second):
+			t.Fatal("no llamó a rupaDecide")
+			return ""
+		}
+	}
+	waitRunDone := func() {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rupaMu.Lock()
+			_, running := rupaRuns[group.String()]
+			rupaMu.Unlock()
+			if !running {
+				for {
+					select {
+					case <-decideCh:
+					default:
+						return
+					}
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatal("rupaRespond no terminó")
+	}
+
+	// Observe en grupo off: la mención fuerza el encolado con delay 0.
+	rupaObserve(&events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: sender}, ID: "M-PN"},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        proto.String("hola rupa"),
+			ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"580000000001@s.whatsapp.net"}},
+		}},
+	})
+	promptPN := waitDecide()
+	waitRunDone()
+	if !strings.Contains(promptPN, "MENSAJES RECIENTES:\n- [") || !strings.Contains(promptPN, "hola rupa") {
+		t.Fatalf("mención PN no llegó a S1 con el mensaje:\n%s", promptPN)
+	}
+	rupaTestClearObserveState()
+
+	// Imagen con ContextInfo mention en grupo off.
+	downloads, visions = 0, 0
+	rupaObserve(&events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: sender}, ID: "M-IMG"},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Mimetype: proto.String("image/jpeg"),
+			ContextInfo: &waE2E.ContextInfo{
+				Participant: proto.String("580000000001@s.whatsapp.net"),
+			},
+		}},
+	})
+	promptImg := waitDecide()
+	waitRunDone()
+	if !strings.Contains(promptImg, "[IMAGEN ADJUNTA]: desc") {
+		t.Fatalf("mención en ImageMessage no llegó a S1:\n%s", promptImg)
+	}
+	if downloads != 1 || visions != 1 {
+		t.Fatalf("ImageMessage procesada: descargas=%d vision=%d, espere 1/1", downloads, visions)
+	}
+	rupaTestClearObserveState()
+
+	// Video con ContextInfo mention en grupo off.
+	downloads, visions = 0, 0
+	rupaObserve(&events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: group, Sender: sender}, ID: "M-VID"},
+		Message: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+			Mimetype: proto.String("video/mp4"),
+			ContextInfo: &waE2E.ContextInfo{
+				MentionedJID: []string{"580000000002@lid"},
+			},
+		}},
+	})
+	promptVid := waitDecide()
+	waitRunDone()
+	if !strings.Contains(promptVid, "[VIDEO MUDO: ignorado]") {
+		t.Fatalf("mención en VideoMessage no llegó a S1:\n%s", promptVid)
+	}
+	if downloads != 1 {
+		t.Fatalf("VideoMessage no descargó: downloads=%d", downloads)
+	}
+}
+
+func TestRupaBuildLineCitaCacheSinVision(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+
+	prevVision := rupaVision
+	visions := 0
+	rupaVision = func(string, string) (string, error) {
+		visions++
+		return "VISION_LLAMADA", nil
+	}
+	t.Cleanup(func() { rupaVision = prevVision })
+	t.Setenv("LLM_BASE_URL", "http://127.0.0.1")
+	t.Setenv("LLM_API_KEY", "test-key")
+
+	chat, _ := types.ParseJID("1205@g.us")
+	sender := types.NewJID("580000000003", types.DefaultUserServer)
+	rupaCacheHistory(chat.String(), rupaHistoryEntry{
+		StanzaID: "Q1", Author: sender.String(), Name: "CacheName", Kind: "IMAGEN", Content: "contenido-cache",
+	})
+	downloads := 0
+	download := func(*waE2E.Message) ([]byte, error) {
+		downloads++
+		return []byte("data"), nil
+	}
+	msg := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "M1", Timestamp: time.Date(2026, 12, 14, 13, 5, 0, 0, time.UTC)},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("hola"),
+			ContextInfo: &waE2E.ContextInfo{
+				StanzaID:      proto.String("Q1"),
+				Participant:   proto.String(sender.String()),
+				QuotedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}},
+			},
+		}},
+	}
+	ctx := &core.Context{Message: msg}
+	line, _ := rupaBuildLine(ctx, msg, download)
+	if !strings.Contains(line, `respondiendo a CacheName (IMAGEN: "contenido-cache")`) {
+		t.Fatalf("cita cacheada no usada: %q", line)
+	}
+	if downloads != 0 || visions != 0 {
+		t.Fatalf("cache hit descargó/visionó: downloads=%d visions=%d", downloads, visions)
+	}
+
+	// La cita en un ImageMessage entrante también debe encontrarse por ContextInfo
+	// y resolverse desde caché sin visionar el citado (solo la imagen actual).
+	visions = 0
+	downloads = 0
+	msg2 := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "M2", Timestamp: time.Date(2026, 12, 14, 13, 6, 0, 0, time.UTC)},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Mimetype: proto.String("image/jpeg"),
+			Caption:  proto.String("mira"),
+			ContextInfo: &waE2E.ContextInfo{
+				StanzaID:      proto.String("Q1"),
+				QuotedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}},
+			},
+		}},
+	}
+	ctx2 := &core.Context{Message: msg2}
+	line2, _ := rupaBuildLine(ctx2, msg2, download)
+	if !strings.Contains(line2, `respondiendo a CacheName (IMAGEN: "contenido-cache")`) {
+		t.Fatalf("cita en ImageMessage no usó caché: %q", line2)
+	}
+	if downloads != 1 || visions != 1 {
+		t.Fatalf("descargas=%d vision=%d, espere solo la imagen actual 1/1", downloads, visions)
+	}
+}
+
+func TestRupaBuildLineCaptionsYVideoCitado(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+
+	prevVision := rupaVision
+	rupaVision = func(string, string) (string, error) { return "desc imagen", nil }
+	prevHas, prevExtract, prevTrans := rupaVideoHasAudioFn, rupaExtractAudioFn, rupaTranscribeFn
+	rupaVideoHasAudioFn = func(string) bool { return false }
+	t.Cleanup(func() {
+		rupaVision = prevVision
+		rupaVideoHasAudioFn, rupaExtractAudioFn, rupaTranscribeFn = prevHas, prevExtract, prevTrans
+	})
+	t.Setenv("LLM_BASE_URL", "http://127.0.0.1")
+	t.Setenv("LLM_API_KEY", "test-key")
+
+	chat, _ := types.ParseJID("1205@g.us")
+	sender := types.NewJID("580000000003", types.DefaultUserServer)
+	ctx := &core.Context{Message: &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}}}}
+
+	// Imagen con caption.
+	imgMsg := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "I1", Timestamp: time.Date(2026, 12, 14, 13, 5, 0, 0, time.UTC)},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Mimetype: proto.String("image/jpeg"), Caption: proto.String("mi caption"),
+		}},
+	}
+	line, _ := rupaBuildLine(ctx, imgMsg, func(*waE2E.Message) ([]byte, error) { return []byte("img"), nil })
+	if !strings.Contains(line, "[IMAGEN ADJUNTA]: desc imagen | Caption: mi caption") {
+		t.Fatalf("caption de imagen no conservado: %q", line)
+	}
+	if !strings.HasPrefix(line, "[13:05]") {
+		t.Fatalf("formato de línea alterado: %q", line)
+	}
+
+	// Video mudo con caption.
+	vidMute := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "V1", Timestamp: time.Date(2026, 12, 14, 13, 6, 0, 0, time.UTC)},
+		Message: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+			Mimetype: proto.String("video/mp4"), Caption: proto.String("cap mudo"),
+		}},
+	}
+	lineMute, _ := rupaBuildLine(ctx, vidMute, func(*waE2E.Message) ([]byte, error) { return []byte("video"), nil })
+	if !strings.Contains(lineMute, "[VIDEO MUDO: ignorado] | Caption: cap mudo") {
+		t.Fatalf("caption de video mudo no conservado: %q", lineMute)
+	}
+
+	// Video con audio y caption.
+	rupaVideoHasAudioFn = func(string) bool { return true }
+	rupaExtractAudioFn = func(string) ([]byte, time.Duration, error) { return []byte("ogg"), 7 * time.Second, nil }
+	rupaTranscribeFn = func([]byte, uint32) string { return "transcripcion" }
+	vidAudio := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "V2", Timestamp: time.Date(2026, 12, 14, 13, 7, 0, 0, time.UTC)},
+		Message: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+			Mimetype: proto.String("video/mp4"), Caption: proto.String("cap con audio"),
+		}},
+	}
+	lineAudio, _ := rupaBuildLine(ctx, vidAudio, func(*waE2E.Message) ([]byte, error) { return []byte("video"), nil })
+	if !strings.Contains(lineAudio, `[VIDEO CON AUDIO (7s) — transcripción]: "transcripcion" | Caption: cap con audio`) {
+		t.Fatalf("caption de video con audio no conservado: %q", lineAudio)
+	}
+
+	// Video citado en cache-miss.
+	rupaExtractAudioFn = func(string) ([]byte, time.Duration, error) { return []byte("ogg"), 3 * time.Second, nil }
+	rupaTranscribeFn = func([]byte, uint32) string { return "video-quote" }
+	quotedVideo := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "M-QV", Timestamp: time.Date(2026, 12, 14, 13, 8, 0, 0, time.UTC)},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("mira"),
+			ContextInfo: &waE2E.ContextInfo{
+				StanzaID:    proto.String("Q-VID-NO-CACHE"),
+				Participant: proto.String(sender.String()),
+				QuotedMessage: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+					Mimetype: proto.String("video/mp4"),
+				}},
+			},
+		}},
+	}
+	downloads := 0
+	lineQuoted, _ := rupaBuildLine(ctx, quotedVideo, func(*waE2E.Message) ([]byte, error) {
+		downloads++
+		return []byte("video"), nil
+	})
+	if !strings.Contains(lineQuoted, `respondiendo a`) || !strings.Contains(lineQuoted, `(VIDEO:`) || !strings.Contains(lineQuoted, `video-quote`) {
+		t.Fatalf("video citado no manejado: %q", lineQuoted)
+	}
+	if downloads != 1 {
+		t.Fatalf("video citado descargas=%d, espere 1", downloads)
 	}
 }

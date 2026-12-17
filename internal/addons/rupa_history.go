@@ -27,9 +27,13 @@ type rupaHistoryEntry struct {
 }
 
 var (
-	rupaHistoryMu sync.Mutex
-	rupaHistory   = map[string][]rupaHistoryEntry{}
-	rupaHistLimit = 150
+	rupaHistoryMu       sync.Mutex
+	rupaHistory         = map[string][]rupaHistoryEntry{}
+	rupaHistLimit       = 150
+	rupaTranscribeFn    = rupaTranscribe
+	rupaVideoHasAudioFn = rupaVideoHasAudio
+	rupaExtractAudioFn  = rupaExtractAudio
+	rupaDownloadSubFn   = rupaDownloadSub
 )
 
 func rupaUnwrapMessage(msg *waE2E.Message) *waE2E.Message {
@@ -62,6 +66,31 @@ func rupaUnwrapMessage(msg *waE2E.Message) *waE2E.Message {
 		}
 	}
 	return msg
+}
+
+func rupaContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
+	if msg == nil {
+		return nil
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		return ext.GetContextInfo()
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		return img.GetContextInfo()
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		return vid.GetContextInfo()
+	}
+	if audio := msg.GetAudioMessage(); audio != nil {
+		return audio.GetContextInfo()
+	}
+	if st := msg.GetStickerMessage(); st != nil {
+		return st.GetContextInfo()
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc.GetContextInfo()
+	}
+	return nil
 }
 
 func rupaAuthorLabel(ctx *core.Context, jid string) string {
@@ -186,39 +215,52 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 	stanza := msg.Info.ID
 
 	quoted := ""
-	if ci := plain.GetExtendedTextMessage().GetContextInfo(); ci != nil && ci.GetQuotedMessage() != nil {
-		q := rupaUnwrapMessage(ci.GetQuotedMessage())
-		qAuthor := ci.GetParticipant()
-		qName := rupaAuthorLabel(ctx, qAuthor)
-		qText := core.ExtractText(q)
-		qKind := "TEXTO"
-		if q.GetImageMessage() != nil {
-			qKind = "IMAGEN"
-			qText = rupaVisionDescribe(dl(q), rupaGetConfig().VisionImagePrompt)
-		} else if q.GetStickerMessage() != nil {
-			qKind = "STICKER"
-			qText = rupaVisionDescribe(dl(q), rupaGetConfig().VisionStickerPrompt)
-		} else if q.GetAudioMessage() != nil {
-			qKind = "AUDIO"
-			qText = rupaTranscribe(dl(q), q.GetAudioMessage().GetSeconds())
+	if ci := rupaContextInfo(plain); ci != nil && ci.GetQuotedMessage() != nil {
+		cached := false
+		if stanzaID := ci.GetStanzaID(); stanzaID != "" {
+			if e, ok := rupaFindStanza(msg.Info.Chat.String(), stanzaID); ok {
+				quoted = fmt.Sprintf(" [respondiendo a %s (%s: %q)]", e.Name, e.Kind, e.Content)
+				cached = true
+			}
 		}
-		quoted = fmt.Sprintf(" [respondiendo a %s (%s: %q)]", qName, qKind, qText)
-		if e, ok := rupaFindStanza(msg.Info.Chat.String(), ci.GetStanzaID()); ok {
-			quoted = fmt.Sprintf(" [respondiendo a %s (%s: %q)]", e.Name, e.Kind, e.Content)
+		if !cached {
+			q := rupaUnwrapMessage(ci.GetQuotedMessage())
+			qAuthor := ci.GetParticipant()
+			qName := rupaAuthorLabel(ctx, qAuthor)
+			qText := core.ExtractText(q)
+			qKind := "TEXTO"
+			if q.GetImageMessage() != nil {
+				qKind = "IMAGEN"
+				qText = rupaVisionDescribe(dl(q), rupaGetConfig().VisionImagePrompt)
+			} else if q.GetStickerMessage() != nil {
+				qKind = "STICKER"
+				qText = rupaVisionDescribe(dl(q), rupaGetConfig().VisionStickerPrompt)
+			} else if q.GetAudioMessage() != nil {
+				qKind = "AUDIO"
+				qText = rupaTranscribeFn(dl(q), q.GetAudioMessage().GetSeconds())
+			} else if q.GetVideoMessage() != nil {
+				qKind = "VIDEO"
+				qText = rupaDescribeVideo(ctx, q, download)
+			}
+			quoted = fmt.Sprintf(" [respondiendo a %s (%s: %q)]", qName, qKind, qText)
 		}
 	}
 
-	text := core.ExtractText(plain)
+	caption := strings.TrimSpace(core.ExtractText(plain))
+	text := caption
 	var stickerBytes []byte
 	switch {
 	case plain.GetImageMessage() != nil:
 		text = "[IMAGEN ADJUNTA]: " + rupaVisionDescribe(dl(plain), rupaGetConfig().VisionImagePrompt)
+		if caption != "" {
+			text += " | Caption: " + caption
+		}
 	case plain.GetStickerMessage() != nil:
 		stickerBytes = dl(plain)
 		text = "[STICKER]: " + rupaVisionDescribe(stickerBytes, rupaGetConfig().VisionStickerPrompt)
 	case plain.GetAudioMessage() != nil:
 		data := dl(plain)
-		trans := rupaTranscribe(data, plain.GetAudioMessage().GetSeconds())
+		trans := rupaTranscribeFn(data, plain.GetAudioMessage().GetSeconds())
 		if strings.HasPrefix(trans, "[NOTA DE VOZ (") {
 			text = trans
 		} else {
@@ -226,6 +268,9 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 		}
 	case plain.GetVideoMessage() != nil:
 		text = rupaDescribeVideo(ctx, plain, download)
+		if caption != "" {
+			text += " | Caption: " + caption
+		}
 	}
 	if strings.TrimSpace(text) == "" {
 		return "", stickerBytes
@@ -261,13 +306,13 @@ func rupaDescribeVideo(ctx *core.Context, plain *waE2E.Message, download func(*w
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return "[VIDEO: no se pudo cargar]"
 	}
-	if !rupaVideoHasAudio(path) {
+	if !rupaVideoHasAudioFn(path) {
 		return "[VIDEO MUDO: ignorado]"
 	}
-	audio, dur, err := rupaExtractAudio(path)
+	audio, dur, err := rupaExtractAudioFn(path)
 	if err == nil && len(audio) > 0 {
 		seconds := int(dur / time.Second)
-		return fmt.Sprintf("[VIDEO CON AUDIO (%ds) — transcripción]: %q", seconds, rupaTranscribe(audio, uint32(seconds)))
+		return fmt.Sprintf("[VIDEO CON AUDIO (%ds) — transcripción]: %q", seconds, rupaTranscribeFn(audio, uint32(seconds)))
 	}
 	return "[VIDEO CON AUDIO: transcripción no disponible]"
 }

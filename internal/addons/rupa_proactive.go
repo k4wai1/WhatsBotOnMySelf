@@ -52,6 +52,9 @@ func rupaProactiveChatEnabled(db *sql.DB, chat types.JID) bool {
 	if wagoIsGroupJID(chat) {
 		return rupaChatEnabled(db, chat.String())
 	}
+	if !rupaIsDMChat(chat) {
+		return false
+	}
 	return rupaSetting(db, "dms", false)
 }
 
@@ -163,6 +166,9 @@ func rupaProactiveMark(chat string, now time.Time) {
 }
 
 func rupaProactivePrompt(db *sql.DB, sig rupaProactiveSignal, jid, name, opinion string, affinity, interactions int) string {
+	if strings.TrimSpace(name) == "" {
+		name = jid
+	}
 	memories := rupaSearchMemories(db, strings.Join(sig.Lines, " "), jid, 5)
 	states := rupaActiveStates(db, []string{jid})
 	stickers := rupaStickerCatalog(db)
@@ -181,7 +187,7 @@ SEÑAL QUE DISPARÓ ESTA EVALUACIÓN (%s):
 Decide en silencio. Devuelve SOLO JSON con {"action":"reply|ignore","text":"respuesta corta","bubbles":["..."],"react":"","sticker":"","send_voice":false,"mark":"","importance":1,"perspective":"..."}.
 Si no tienes nada natural que decir, devuelve SOLO {"action":"ignore"}.
 %s`,
-		sig.Chat.String(), perspective, jid, jid, name, affinity, interactions, opinion,
+		sig.Chat.String(), perspective, name, jid, name, affinity, interactions, opinion,
 		rupaOwnerPrompt(), rupaOwnerName(),
 		strings.Join(memories, " | "), strings.Join(states, " | "), strings.Join(stickers, " | "),
 		sig.Kind, strings.Join(sig.Lines, "\n- "), rupaGetConfig().System1Rules)

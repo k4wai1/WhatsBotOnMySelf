@@ -309,6 +309,9 @@ func rupaObserve(evt any) {
 	if msg.Info.IsFromMe {
 		return
 	}
+	if rupaIsViewOnceEvent(msg) || rupaIsEditEvent(msg) {
+		return
+	}
 	db := rupaCurrentDB()
 	if db == nil {
 		return
@@ -324,8 +327,12 @@ func rupaObserve(evt any) {
 		return
 	}
 
+	isGroup := wagoIsGroupJID(msg.Info.Chat)
+	if !isGroup && !rupaIsDMChat(msg.Info.Chat) {
+		return
+	}
 	enabled := false
-	if wagoIsGroupJID(msg.Info.Chat) {
+	if isGroup {
 		enabled = rupaChatEnabled(db, msg.Info.Chat.String())
 	} else {
 		enabled = rupaSetting(db, "dms", false)
@@ -338,28 +345,13 @@ func rupaObserve(evt any) {
 	if rupaIsCommandText(text) {
 		return
 	}
-	mentioned := false
-	if rupaClient != nil && rupaClient.Store.ID != nil {
-		mentioned = strings.Contains(text, "@"+rupaClient.Store.ID.User)
-	}
-	if ci := plain.GetExtendedTextMessage().GetContextInfo(); ci != nil && ci.GetQuotedMessage() != nil {
-		q := rupaUnwrapMessage(ci.GetQuotedMessage())
-		if rupaClient != nil && rupaClient.Store.ID != nil {
-			botUser := rupaClient.Store.ID.User
-			if ci.GetParticipant() != "" && strings.Contains(ci.GetParticipant(), botUser) {
-				mentioned = true
-			}
-			if q != nil && strings.Contains(core.ExtractText(q), "@"+botUser) {
-				mentioned = true
-			}
-		}
-	}
+	mentioned := rupaMessageMentionsBot(plain, text)
 	if !enabled && !mentioned {
 		return
 	}
 
 	ctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
-	download := func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSub(ctx, m) }
+	download := func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSubFn(ctx, m) }
 	line, stickerBytes := rupaBuildLine(ctx, msg, download)
 	if strings.TrimSpace(line) == "" {
 		return
@@ -377,13 +369,161 @@ func rupaObserve(evt any) {
 
 func wagoIsGroupJID(j types.JID) bool { return strings.HasSuffix(j.String(), "@g.us") }
 
+// rupaIsDMChat acepta únicamente chats de usuario reales (@s.whatsapp.net o @lid).
+func rupaIsDMChat(chat types.JID) bool {
+	if chat.User == "" {
+		return false
+	}
+	return chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer
+}
+
+func rupaMessageHasViewOnce(msg *waE2E.Message) bool {
+	for i := 0; i < 12 && msg != nil; i++ {
+		if msg.GetViewOnceMessage() != nil || msg.GetViewOnceMessageV2() != nil ||
+			msg.GetViewOnceMessageV2Extension() != nil {
+			return true
+		}
+		if msg.GetImageMessage().GetViewOnce() || msg.GetVideoMessage().GetViewOnce() ||
+			msg.GetAudioMessage().GetViewOnce() || msg.GetExtendedTextMessage().GetViewOnce() {
+			return true
+		}
+		switch {
+		case msg.GetDeviceSentMessage().GetMessage() != nil:
+			msg = msg.GetDeviceSentMessage().GetMessage()
+		case msg.GetEphemeralMessage().GetMessage() != nil:
+			msg = msg.GetEphemeralMessage().GetMessage()
+		case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
+		case msg.GetEditedMessage().GetMessage() != nil:
+			msg = msg.GetEditedMessage().GetMessage()
+		case msg.GetAudioStickerMessage().GetMessage() != nil:
+			msg = msg.GetAudioStickerMessage().GetMessage()
+		case msg.GetSpoilerMessage().GetMessage() != nil:
+			msg = msg.GetSpoilerMessage().GetMessage()
+		case msg.GetLottieStickerMessage().GetMessage() != nil:
+			msg = msg.GetLottieStickerMessage().GetMessage()
+		case msg.GetStatusMentionMessage().GetMessage() != nil:
+			msg = msg.GetStatusMentionMessage().GetMessage()
+		case msg.GetBotInvokeMessage().GetMessage() != nil:
+			msg = msg.GetBotInvokeMessage().GetMessage()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func rupaIsViewOnceEvent(evt *events.Message) bool {
+	if evt == nil {
+		return false
+	}
+	if evt.IsViewOnce || evt.IsViewOnceV2 || evt.IsViewOnceV2Extension {
+		return true
+	}
+	return rupaMessageHasViewOnce(evt.RawMessage) || rupaMessageHasViewOnce(evt.Message)
+}
+
+func rupaMessageHasEditedWrapper(msg *waE2E.Message) bool {
+	for i := 0; i < 10 && msg != nil; i++ {
+		if msg.GetEditedMessage() != nil {
+			return true
+		}
+		switch {
+		case msg.GetDeviceSentMessage().GetMessage() != nil:
+			msg = msg.GetDeviceSentMessage().GetMessage()
+		case msg.GetEphemeralMessage().GetMessage() != nil:
+			msg = msg.GetEphemeralMessage().GetMessage()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func rupaIsEditEvent(evt *events.Message) bool {
+	if evt == nil {
+		return false
+	}
+	if evt.IsEdit {
+		return true
+	}
+	return rupaMessageHasEditedWrapper(evt.RawMessage) || rupaMessageHasEditedWrapper(evt.Message)
+}
+
+func rupaBotUsers() []string {
+	if rupaClient == nil || rupaClient.Store == nil {
+		return nil
+	}
+	out := []string{}
+	add := func(user string) {
+		user = strings.TrimSpace(user)
+		if user != "" && !containsString(out, user) {
+			out = append(out, user)
+		}
+	}
+	if rupaClient.Store.ID != nil {
+		add(rupaClient.Store.ID.User)
+	}
+	add(rupaClient.Store.LID.User)
+	return out
+}
+
+func rupaJIDMatchesUser(raw, user string) bool {
+	if raw == "" || user == "" {
+		return false
+	}
+	if j, err := types.ParseJID(raw); err == nil {
+		return j.User == user
+	}
+	return strings.Contains(raw, user)
+}
+
+func rupaMessageMentionsBot(plain *waE2E.Message, text string) bool {
+	botUsers := rupaBotUsers()
+	if len(botUsers) == 0 {
+		return false
+	}
+	for _, user := range botUsers {
+		if strings.Contains(text, "@"+user) {
+			return true
+		}
+	}
+	ci := rupaContextInfo(plain)
+	if ci == nil {
+		return false
+	}
+	if q := rupaUnwrapMessage(ci.GetQuotedMessage()); q != nil {
+		qText := core.ExtractText(q)
+		for _, user := range botUsers {
+			if strings.Contains(qText, "@"+user) {
+				return true
+			}
+		}
+	}
+	if participant := ci.GetParticipant(); participant != "" {
+		for _, user := range botUsers {
+			if rupaJIDMatchesUser(participant, user) {
+				return true
+			}
+		}
+	}
+	for _, raw := range ci.GetMentionedJID() {
+		for _, user := range botUsers {
+			if rupaJIDMatchesUser(raw, user) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	plain := rupaUnwrapMessage(msg.Message)
 	if plain == nil {
 		return
 	}
 	cctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
-	dl := func(m *waE2E.Message) []byte { b, _ := rupaDownloadSub(cctx, m); return b }
+	dl := func(m *waE2E.Message) []byte { b, _ := rupaDownloadSubFn(cctx, m); return b }
 	summary := strings.TrimSpace(core.ExtractText(plain))
 	switch {
 	case plain.GetImageMessage() != nil:
@@ -393,7 +533,7 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	case plain.GetAudioMessage() != nil:
 		summary = "[AUDIO]: " + rupaTranscribe(dl(plain), plain.GetAudioMessage().GetSeconds())
 	case plain.GetVideoMessage() != nil:
-		summary = rupaDescribeVideo(cctx, plain, func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSub(cctx, m) })
+		summary = rupaDescribeVideo(cctx, plain, func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSubFn(cctx, m) })
 	}
 	if summary == "" {
 		summary = "[estado multimedia]"
@@ -479,6 +619,47 @@ func rupaToolObservation(db *sql.DB, jid string, p *rupaPending, decision rupaDe
 	}
 }
 
+type rupaSystem1PromptData struct {
+	Chat         string
+	Perspective  string
+	JID          string
+	Name         string
+	Affinity     int
+	Interactions int
+	Opinion      string
+	OwnerPrompt  string
+	OwnerName    string
+	Memories     []string
+	States       []string
+	Stickers     []string
+	Lines        []string
+	Rules        string
+}
+
+func rupaBuildSystem1Prompt(d rupaSystem1PromptData) string {
+	name := strings.TrimSpace(d.Name)
+	if name == "" {
+		name = d.JID
+	}
+	return fmt.Sprintf(`CHAT: %s
+PERSPECTIVA DE RUPA SOBRE ESTE CHAT: %s
+USUARIO: %s (jid real: %s, nombre: %s, afinidad: %d, interacciones: %d, opinión: %s)
+DUEÑO: %s (%s)
+RECUERDOS: %s
+ESTADOS VIGENTES: %s
+STICKERS DISPONIBLES: %s
+MENSAJES RECIENTES:
+- %s
+
+Decide si respondes. Devuelve SOLO JSON con:
+{"action":"reply|react|ignore|tool","tool_name":"buscar_historial|ver_estados|buscar_sticker","tool_query":"consulta","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","send_voice":false,"want_voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
+Si necesitas memoria, estados vigentes o stickers, elige action:"tool" con tool_name y tool_query; recibirás el resultado real como OBSERVACIÓN y entonces darás la acción final (reply/react/ignore). Máximo 3 herramientas por turno.
+%s`,
+		d.Chat, d.Perspective, name, d.JID, name, d.Affinity, d.Interactions, d.Opinion,
+		d.OwnerPrompt, d.OwnerName, strings.Join(d.Memories, " | "), strings.Join(d.States, " | "),
+		strings.Join(d.Stickers, " | "), strings.Join(d.Lines, "\n- "), d.Rules)
+}
+
 func rupaRespond(ctx *core.Context, p *rupaPending) {
 	db := rupaCurrentDB()
 	if db == nil || len(p.Lines) == 0 {
@@ -490,32 +671,29 @@ func rupaRespond(ctx *core.Context, p *rupaPending) {
 	start := time.Now()
 	rupaPresence(rupaClient, p.Chat, true)
 
-	jid, number := rupaRealJID(ctx, rupaCurrentStore())
+	jid, _ := rupaRealJID(ctx, rupaCurrentStore())
 	name, opinion, affinity, interactions := rupaUser(db, jid)
-	if name == "" {
-		name = number
-	}
 	memories := rupaSearchMemories(db, strings.Join(p.Lines, " "), jid, 5)
 	states := rupaActiveStates(db, rupaParticipantJIDs(p.Lines))
 	stickers := rupaStickerCatalog(db)
 	perspective := rupaPerspective(db, p.Chat.String())
 	owner := rupaOwnerPrompt()
-	prompt := fmt.Sprintf(`CHAT: %s
-PERSPECTIVA DE RUPA SOBRE ESTE CHAT: %s
-USUARIO: %s (jid real: %s, nombre: %s, afinidad: %d, interacciones: %d, opinión: %s)
-DUEÑO: %s (RUPA_OWNER_NAME=%s)
-RECUERDOS: %s
-ESTADOS VIGENTES: %s
-STICKERS DISPONIBLES: %s
-MENSAJES RECIENTES:
-- %s
-
-Decide si respondes. Devuelve SOLO JSON con:
-{"action":"reply|react|ignore|tool","tool_name":"buscar_historial|ver_estados|buscar_sticker","tool_query":"consulta","text":"respuesta corta","bubbles":["burbuja1","burbuja2"],"react":"emoji opcional","sticker":"descripcion o vacio","send_voice":false,"want_voice":false,"mark":"hecho importante o vacio","importance":1,"perspective":"tu perspectiva actual de este chat"}
-Si necesitas memoria, estados vigentes o stickers, elige action:"tool" con tool_name y tool_query; recibirás el resultado real como OBSERVACIÓN y entonces darás la acción final (reply/react/ignore). Máximo 3 herramientas por turno.
-%s`,
-		p.Chat.String(), perspective, jid, jid, name, affinity, interactions, opinion, owner, rupaOwnerName(),
-		strings.Join(memories, " | "), strings.Join(states, " | "), strings.Join(stickers, " | "), rupaGetConfig().System1Rules, strings.Join(p.Lines, "\n- "))
+	prompt := rupaBuildSystem1Prompt(rupaSystem1PromptData{
+		Chat:         p.Chat.String(),
+		Perspective:  perspective,
+		JID:          jid,
+		Name:         name,
+		Affinity:     affinity,
+		Interactions: interactions,
+		Opinion:      opinion,
+		OwnerPrompt:  owner,
+		OwnerName:    rupaOwnerName(),
+		Memories:     memories,
+		States:       states,
+		Stickers:     stickers,
+		Lines:        p.Lines,
+		Rules:        rupaGetConfig().System1Rules,
+	})
 
 	decision, err := rupaDecide(runCtx, prompt)
 	if err != nil {
