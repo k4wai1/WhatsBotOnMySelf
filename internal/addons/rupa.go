@@ -558,6 +558,12 @@ func (Rupa) Handle(ctx *core.Context) error {
 		}
 	case "me":
 		return rupaHandleMe(ctx, db)
+	case "dedupe":
+		if !rupaIsOwner(ctx) {
+			return ctx.React("⛔")
+		}
+		apply := len(ctx.Args) > 1 && strings.ToLower(ctx.Args[1]) == "apply"
+		return rupaHandleDedupe(ctx, db, apply)
 	case "stats", "prune":
 		if !rupaIsOwner(ctx) {
 			return ctx.React("⛔")
@@ -601,7 +607,8 @@ func rupaHelp(ctx *core.Context) string {
 		"• `" + p + " on/off status` — observar estados (dueño)\n" +
 		"• `" + p + " <texto>` — obligarla a responder\n" +
 		"• `" + p + " me` — qué piensa de ti\n" +
-		"• `" + p + " stats` / `prune` — uso y poda (dueño)\n\n" +
+		"• `" + p + " stats` / `prune` — uso y poda (dueño)\n" +
+		"• `" + p + " dedupe [apply]` — fusiona identidades LID/PN (dueño, con backup)\n\n" +
 		"Por defecto está desactivada en grupos y DMs."
 }
 

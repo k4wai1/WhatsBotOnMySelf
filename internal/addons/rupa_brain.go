@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -129,7 +130,73 @@ func rupaSummarizeMemories(ctx context.Context, facts []string) (string, error) 
 	if !llmAvailable() {
 		return strings.Join(facts[:minInt(len(facts), 3)], " | "), nil
 	}
-	return rupaLLM(ctx, prompt)
+	llmCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	return rupaLLM(llmCtx, prompt)
+}
+
+// rupaSummarizeLowMemories resume los recuerdos de baja importancia por
+// (usuario, chat) y los reemplaza por un único recuerdo consolidado de la
+// misma identidad. Devuelve cuántos borró.
+func rupaSummarizeLowMemories(db *sql.DB) int {
+	if db == nil {
+		return 0
+	}
+	rows, err := db.Query(`SELECT id,COALESCE(user_jid,''),COALESCE(chat_jid,''),fact
+		FROM rupa_memories WHERE importance<=5 ORDER BY created ASC LIMIT 200`)
+	if err != nil {
+		slogRupa("leer memorias para resumir", err)
+		return 0
+	}
+	type low struct {
+		id         int64
+		user, chat string
+		fact       string
+	}
+	items := []low{}
+	for rows.Next() {
+		var it low
+		if rows.Scan(&it.id, &it.user, &it.chat, &it.fact) == nil {
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+	if len(items) == 0 {
+		return 0
+	}
+
+	groups := map[string][]low{}
+	order := []string{}
+	for _, it := range items {
+		key := it.user + "\x00" + it.chat
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], it)
+	}
+
+	deleted := 0
+	for _, key := range order {
+		group := groups[key]
+		facts := make([]string, 0, len(group))
+		for _, it := range group {
+			facts = append(facts, it.fact)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		summary, err := rupaSummarizeMemories(ctx, facts)
+		cancel()
+		if err == nil && summary != "" {
+			rupaInsertMemory(db, group[0].user, group[0].chat, summary, 6, nil)
+		}
+		for _, it := range group {
+			if _, e := db.Exec(`DELETE FROM rupa_memories WHERE id=?`, it.id); e != nil {
+				slogRupa("borrar memoria resumida", e)
+				continue
+			}
+			deleted++
+		}
+	}
+	return deleted
 }
 
 func rupaOwnerJIDs() []string { return wagoOwnerNumbers() }
@@ -149,10 +216,30 @@ func rupaIsOwner(ctx *core.Context) bool {
 	if ctx == nil || ctx.Message == nil {
 		return false
 	}
+	// Mensajes enviados por la propia cuenta del bot.
+	if ctx.Message.Info.IsFromMe {
+		return true
+	}
 	owners := rupaOwnerJIDs()
-	for _, jid := range wagoSenderJIDs(ctx) {
+	senders := wagoSenderJIDs(ctx)
+	for _, jid := range senders {
 		if containsString(owners, jid.User) {
 			return true
+		}
+		if pn := rupaLookupPNFromStore(ctx.Store, jid); pn != "" && containsString(owners, pn) {
+			return true
+		}
+	}
+	// La propia cuenta del bot (IsFromMe) es dueña aunque el remitente llegue
+	// como @lid o con dispositivo :AD.
+	if ctx.Client != nil && ctx.Client.Store != nil {
+		for _, sender := range senders {
+			if id := ctx.Client.Store.ID; id != nil && wagoSameUser(*id, sender) {
+				return true
+			}
+			if wagoSameUser(ctx.Client.Store.LID, sender) {
+				return true
+			}
 		}
 	}
 	return false
@@ -281,6 +368,72 @@ func rupaCanonicalUserJIDString(ctx *core.Context, st *store.Store, raw string) 
 	return canonical.String()
 }
 
+// rupaGroupLIDMu protege la caché local LID→PN resuelta desde GroupInfo.
+var (
+	rupaGroupLIDMu    sync.Mutex
+	rupaGroupLIDCache = map[string]rupaGroupLIDEntry{}
+	rupaGroupInfoFn   = func(ctx *core.Context) (*types.GroupInfo, error) { return wagoGroupInfo(ctx) }
+	rupaGroupLIDTTL   = time.Hour
+)
+
+type rupaGroupLIDEntry struct {
+	pn string
+	at time.Time
+}
+
+// rupaResolveGroupLID busca un @lid ausente del contact store entre los
+// participantes del grupo. Solo debe llamarse desde el worker (hace red), con
+// timeout corto; el resultado se cachea para no repetir la consulta.
+func rupaResolveGroupLID(ctx *core.Context, j types.JID) string {
+	if ctx == nil || j.Server != types.HiddenUserServer || j.User == "" {
+		return ""
+	}
+	key := ctx.ChatJID().String() + "|" + j.String()
+	rupaGroupLIDMu.Lock()
+	if e, ok := rupaGroupLIDCache[key]; ok && time.Since(e.at) < rupaGroupLIDTTL {
+		rupaGroupLIDMu.Unlock()
+		return e.pn
+	}
+	rupaGroupLIDMu.Unlock()
+	if ctx.Client == nil || !wagoIsGroupJID(ctx.ChatJID()) {
+		return ""
+	}
+
+	infoCh := make(chan *types.GroupInfo, 1)
+	groupInfoFn := rupaGroupInfoFn
+	go func() {
+		defer func() { _ = recover() }()
+		info, err := groupInfoFn(ctx)
+		if err != nil {
+			info = nil
+		}
+		infoCh <- info
+	}()
+	var info *types.GroupInfo
+	select {
+	case info = <-infoCh:
+	case <-time.After(5 * time.Second):
+		return ""
+	}
+	pn := ""
+	if info != nil {
+		for _, p := range info.Participants {
+			if wagoSameUser(p.LID, j) || wagoSameUser(p.JID, j) {
+				if p.PhoneNumber.User != "" {
+					pn = p.PhoneNumber.User
+				} else if p.JID.Server == types.DefaultUserServer {
+					pn = p.JID.User
+				}
+				break
+			}
+		}
+	}
+	rupaGroupLIDMu.Lock()
+	rupaGroupLIDCache[key] = rupaGroupLIDEntry{pn: pn, at: time.Now()}
+	rupaGroupLIDMu.Unlock()
+	return pn
+}
+
 // rupaRealJID resuelve la identidad canónica del remitente sin fabricar PN.
 func rupaRealJID(ctx *core.Context, st *store.Store) (string, string) {
 	if ctx == nil {
@@ -299,6 +452,9 @@ func rupaRealJID(ctx *core.Context, st *store.Store) (string, string) {
 			return j.String(), j.User
 		}
 		if pn := rupaLookupPNFromStore(st, j); pn != "" {
+			return types.NewJID(pn, types.DefaultUserServer).String(), pn
+		}
+		if pn := rupaResolveGroupLID(ctx, j); pn != "" {
 			return types.NewJID(pn, types.DefaultUserServer).String(), pn
 		}
 		if lidFallback.IsEmpty() {

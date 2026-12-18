@@ -8,6 +8,9 @@ import (
 )
 
 func TestMuestrasStickers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("muestras de stickers requieren ffmpeg/webpmux y son lentas")
+	}
 	for _, bin := range []string{"ffmpeg", "ffprobe", "webpmux", "dwebp"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s no disponible", bin)

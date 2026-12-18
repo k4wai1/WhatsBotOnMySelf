@@ -58,6 +58,10 @@ func rupaSetup(t *testing.T) (*sql.DB, func()) {
 	core.SetRoot(dir)
 	prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay, prevHumanMin, prevHumanMax := rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay, rupaHumanMin, rupaHumanMax
 	prevCfgPath, prevCfgData, prevCfgMod := rupaConfigPath, rupaConfigData, rupaConfigMod
+	rupaVacuumMu.Lock()
+	prevVacuumLast := rupaVacuumLast
+	rupaVacuumLast = time.Time{}
+	rupaVacuumMu.Unlock()
 	rupaDBPath = func() string { return filepath.Join(dir, "rupa.db") }
 	rupaStickersDir = func() string { return filepath.Join(dir, "stickers") }
 	rupaClient, rupaStoreDB = nil, nil
@@ -76,6 +80,9 @@ func rupaSetup(t *testing.T) (*sql.DB, func()) {
 		_ = db.Close()
 		rupaDBPath, rupaStickersDir, rupaClient, rupaStoreDB, rupaDecide, rupaBubbleDelay, rupaHumanMin, rupaHumanMax = prevDB, prevDir, prevClient, prevStore, prevDecide, prevDelay, prevHumanMin, prevHumanMax
 		rupaConfigPath, rupaConfigData, rupaConfigMod = prevCfgPath, prevCfgData, prevCfgMod
+		rupaVacuumMu.Lock()
+		rupaVacuumLast = prevVacuumLast
+		rupaVacuumMu.Unlock()
 	}
 }
 
@@ -225,25 +232,33 @@ func TestRupaPodaAutomatica(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
 	prevStart, prevStop := rupaPruneStart.Load(), rupaPruneStop.Load()
-	rupaPruneStart.Store(1024)
-	rupaPruneStop.Store(512)
-	defer func() { rupaPruneStart.Store(prevStart); rupaPruneStop.Store(prevStop) }()
+	prevHard := rupaHardCap.Load()
+	rupaPruneStart.Store(300 * 1024)
+	rupaPruneStop.Store(200 * 1024)
+	rupaHardCap.Store(400 * 1024)
+	defer func() {
+		rupaPruneStart.Store(prevStart)
+		rupaPruneStop.Store(prevStop)
+		rupaHardCap.Store(prevHard)
+	}()
 
 	dir := rupaStickersDir()
 	_ = os.MkdirAll(dir, 0o755)
 	big := filepath.Join(dir, "big.webp")
-	_ = os.WriteFile(big, make([]byte, 4096), 0o600)
+	if err := os.WriteFile(big, make([]byte, 256*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,0,?)`, big, "big", 1)
 
-	total, err := rupaPrune(db, false)
+	total, err := rupaMaintainStorage(db, false)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("poda: %v (total=%d)", err, total)
 	}
 	if _, err := os.Stat(big); !os.IsNotExist(err) {
 		t.Fatal("el sticker debía podarse")
 	}
-	if total > int64(rupaHardCapMB)*1024*1024 {
-		t.Fatalf("total=%d", total)
+	if total > rupaHardCap.Load() {
+		t.Fatalf("total=%d supera el techo duro", total)
 	}
 }
 

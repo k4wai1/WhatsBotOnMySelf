@@ -199,6 +199,8 @@ var helpInternalCommands = map[string]bool{
 	"server": true, "fetch": true, "speed": true, "prefix": true,
 	"setprefix": true, "getpp": true, "restart": true, "looger": true,
 	"cor": true, "info": true, "files": true, "repo": true, "git": true,
+	// Rupa es administración/dueño: no debe aparecer en el menú público.
+	"rupa": true,
 }
 
 func helpIsInternal(command string) bool {

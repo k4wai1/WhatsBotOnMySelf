@@ -694,15 +694,15 @@ func rupaDiskFree(path string) (int64, error) {
 	return int64(st.Bavail) * int64(st.Bsize), nil
 }
 
-// rupaVacuumIfDue ejecuta VACUUM solo si pasó el cooldown y hay espacio libre
-// suficiente (tamaño actual de la DB + margen). No mantiene ningún lock
-// mientras VACUUM corre.
-func rupaVacuumIfDue(db *sql.DB) (bool, error) {
+// rupaVacuumIfDue ejecuta VACUUM solo si pasó el cooldown (salvo force) y hay
+// espacio libre suficiente (tamaño actual de la DB + margen). No mantiene
+// ningún lock mientras VACUUM corre.
+func rupaVacuumIfDue(db *sql.DB, force bool) (bool, error) {
 	if db == nil {
 		return false, nil
 	}
 	rupaVacuumMu.Lock()
-	if !rupaVacuumLast.IsZero() && rupaVacuumNow().Sub(rupaVacuumLast) < rupaVacuumGap {
+	if !force && !rupaVacuumLast.IsZero() && rupaVacuumNow().Sub(rupaVacuumLast) < rupaVacuumGap {
 		rupaVacuumMu.Unlock()
 		return false, nil
 	}
@@ -783,11 +783,19 @@ func rupaMaintainStorage(db *sql.DB, force bool) (int64, error) {
 	}
 
 	vacuumSkipped := false
+	consolidated := false
 	for iter := 0; iter < 32 && total > limit; iter++ {
 		before := total
 		excess := total - target
 		if excess < 1 {
 			excess = 1
+		}
+		if !consolidated {
+			consolidated = true
+			if n := rupaSummarizeLowMemories(db); n > 0 {
+				_, _, total = rupaUsage(db)
+				continue
+			}
 		}
 		_, deleted, err := rupaDeleteOldMemories(db, excess)
 		if err != nil {
@@ -807,7 +815,10 @@ func rupaMaintainStorage(db *sql.DB, force bool) (int64, error) {
 			if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 				slogRupa("checkpoint poda", err)
 			}
-			executed, err := rupaVacuumIfDue(db)
+			// Sobre el techo duro se ignora el cooldown: hay que recuperar
+			// espacio ya. El chequeo de disco libre sigue aplicando siempre.
+			forceVacuum := total > rupaHardCap.Load()
+			executed, err := rupaVacuumIfDue(db, forceVacuum)
 			if err != nil {
 				slogRupa("VACUUM de poda", err)
 			}
@@ -819,6 +830,27 @@ func rupaMaintainStorage(db *sql.DB, force bool) (int64, error) {
 		}
 		_, _, total = rupaUsage(db)
 		if total >= before && deleted == 0 {
+			break
+		}
+	}
+	// Emergencia: si aún se supera el techo duro (p. ej. todo son memorias
+	// protegidas), se borra por importancia ascendente como último recurso.
+	hardCap := rupaHardCap.Load()
+	for total > hardCap {
+		before := total
+		res, err := db.Exec(`DELETE FROM rupa_memories WHERE id IN (
+			SELECT id FROM rupa_memories ORDER BY importance ASC, created ASC LIMIT 200)`)
+		if err != nil {
+			return total, fmt.Errorf("rupa: borrado de emergencia de memorias: %w", err)
+		}
+		deleted, _ := res.RowsAffected()
+		if deleted == 0 {
+			rupaEvictStickers(db, rupaStickersDir(), 0)
+		}
+		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			slogRupa("checkpoint de emergencia", err)
+		}
+		if _, _, total = rupaUsage(db); deleted == 0 && total >= before {
 			break
 		}
 	}
