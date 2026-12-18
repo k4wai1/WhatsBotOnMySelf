@@ -57,6 +57,68 @@ var (
 	unreadTranscribe  = unreadTranscribeAudio
 )
 
+// unreadTransCache evita que unread y Rupa descarguen/transcriban el mismo
+// audio dos veces: la primera goroutine que lo pide lo hace y las demás
+// esperan su resultado durante un tiempo acotado.
+type unreadTransEntry struct {
+	done chan struct{}
+	text string
+	err  error
+	at   time.Time
+}
+
+var (
+	unreadTransMu    sync.Mutex
+	unreadTransCache = map[string]*unreadTransEntry{}
+	unreadTransTTL   = 5 * time.Minute
+)
+
+func unreadTransKey(msg *events.Message, audio *waE2E.AudioMessage) string {
+	if msg == nil || audio == nil || msg.Info.ID == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s|%s|%x", msg.Info.Chat.String(), msg.Info.ID, audio.GetMediaKey())
+}
+
+// unreadTranscribeShared usa la caché de dedup si el mensaje tiene ID.
+func unreadTranscribeShared(client *whatsmeow.Client, msg *events.Message, audio *waE2E.AudioMessage) (string, error) {
+	return unreadTranscribeSharedFn(msg, audio, func() (string, error) {
+		return unreadTranscribe(client, audio)
+	})
+}
+
+// unreadTranscribeSharedFn ejecuta fn una sola vez por mensaje de audio y
+// comparte el resultado con cualquier otro consumidor (unread o Rupa).
+func unreadTranscribeSharedFn(msg *events.Message, audio *waE2E.AudioMessage, fn func() (string, error)) (string, error) {
+	key := unreadTransKey(msg, audio)
+	if key == "" {
+		return fn()
+	}
+	now := unreadNow()
+	unreadTransMu.Lock()
+	for k, e := range unreadTransCache {
+		if now.Sub(e.at) > unreadTransTTL {
+			delete(unreadTransCache, k)
+		}
+	}
+	if e, ok := unreadTransCache[key]; ok {
+		unreadTransMu.Unlock()
+		select {
+		case <-e.done:
+			return e.text, e.err
+		case <-time.After(90 * time.Second):
+			return "", errors.New("timeout esperando transcripción compartida")
+		}
+	}
+	e := &unreadTransEntry{done: make(chan struct{}), at: now}
+	unreadTransCache[key] = e
+	unreadTransMu.Unlock()
+
+	e.text, e.err = fn()
+	close(e.done)
+	return e.text, e.err
+}
+
 func unreadHistoryPath() string { return core.DataPath("assets", "chatHistory.json") }
 
 func unreadLoad() {
@@ -174,7 +236,7 @@ func unreadHandleIncoming(client *whatsmeow.Client, msg *events.Message) {
 
 	audio := msg.Message.GetAudioMessage()
 	if audio != nil && os.Getenv("GROQ_API_KEY") != "" {
-		transcribed, err := unreadTranscribe(client, audio)
+		transcribed, err := unreadTranscribeShared(client, msg, audio)
 		if err != nil {
 			slog.Error("❌ [unread] Error transcribiendo audio", "error", err)
 			text = "[Audio ininteligible]"

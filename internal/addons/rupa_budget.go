@@ -50,11 +50,14 @@ var (
 	rupaBudgetLast   time.Time
 	rupaBudgetMinGap = 250 * time.Millisecond
 	rupaBudgetHook   = rupaBudgetCheck
+	rupaBudgetNow    = time.Now
 )
 
 // rupaBudgetCheck comprueba el uso de forma barata y poda cuando hace falta.
-// Serializa las podas con un mutex y aplica un rate-limit para no repetirlas
-// en cada inserción; si ya se superó el techo duro no aplica el rate-limit.
+// El mutex se usa solo como reserva de corta duración: la poda (I/O, LLM,
+// VACUUM) corre FUERA de rupaBudgetMu. Si otra goroutine ya reservó la poda
+// reciente, se sale sin bloquear. La reserva se libera con defer y es
+// idempotente ante panic.
 func rupaBudgetCheck(db *sql.DB) {
 	if db == nil {
 		return
@@ -66,17 +69,27 @@ func rupaBudgetCheck(db *sql.DB) {
 	critical := total > rupaHardCap.Load()
 
 	rupaBudgetMu.Lock()
-	defer rupaBudgetMu.Unlock()
-	if !critical && time.Since(rupaBudgetLast) < rupaBudgetMinGap {
+	if !critical && rupaBudgetNow().Sub(rupaBudgetLast) < rupaBudgetMinGap {
+		rupaBudgetMu.Unlock()
 		return
 	}
 	if _, _, total = rupaUsage(db); !rupaNeedPrune(total) {
+		rupaBudgetMu.Unlock()
 		return
 	}
-	rupaBudgetLast = time.Now()
-	if _, err := rupaPrune(db, false); err != nil {
-		slogRupa("poda por presupuesto", err)
-	}
+	rupaBudgetLast = rupaBudgetNow()
+	rupaBudgetMu.Unlock()
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slogRupa("panic en poda por presupuesto", fmt.Errorf("%v", r))
+			}
+		}()
+		if _, err := rupaPrune(db, false); err != nil {
+			slogRupa("poda por presupuesto", err)
+		}
+	}()
 }
 
 // rupaPrune mantiene el conjunto por debajo del techo duro.
@@ -139,9 +152,6 @@ func rupaPrune(db *sql.DB, force bool) (int64, error) {
 	if _, _, total = rupaUsage(db); total > rupaPruneStop.Load() {
 		rupaEvictStickers(db, rupaStickersDir(), rupaPruneStop.Load()-dbBytes)
 	}
-	if _, err := db.Exec(`VACUUM`); err != nil {
-		slogRupa("VACUUM", err)
-	}
 
 	hardCap := rupaHardCap.Load()
 	_, _, total = rupaUsage(db)
@@ -155,9 +165,6 @@ func rupaPrune(db *sql.DB, force bool) (int64, error) {
 		deleted, _ := res.RowsAffected()
 		if deleted == 0 {
 			rupaEvictStickers(db, rupaStickersDir(), 0)
-		}
-		if _, err := db.Exec(`VACUUM`); err != nil {
-			return total, fmt.Errorf("rupa: VACUUM de emergencia: %w", err)
 		}
 		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 			slogRupa("checkpoint de emergencia", err)

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1484,8 +1485,8 @@ func TestRupaObserveFiltrosEntradaFase1(t *testing.T) {
 			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: tc.chat, Sender: sender}, ID: "D-" + tc.name},
 			Message: &waE2E.Message{Conversation: proto.String("hola dm")},
 		})
-		if got := len(rupaTestPending(t)); got != 1 {
-			t.Fatalf("%s: pendientes=%d, espere 1", tc.name, got)
+		if !rupaWaitQueueIdle(5 * time.Second) {
+			t.Fatalf("%s: la cola no drenó", tc.name)
 		}
 		if got := rupaTestHistoryEntries(t, tc.chat.String()); got != 1 {
 			t.Fatalf("%s: historial=%d, espere 1", tc.name, got)
@@ -2423,5 +2424,413 @@ func TestRupaSweepMapasMemoria(t *testing.T) {
 	rupaProactiveMu.Unlock()
 	if n != 0 {
 		t.Fatalf("sweep de cooldowns antiguos dejó %d", n)
+	}
+}
+
+func rupaQueueTestReset(t *testing.T) {
+	t.Helper()
+	rupaResetQueue()
+	prevCfg := rupaQueueCfg
+	t.Cleanup(func() {
+		rupaWaitQueueIdle(10 * time.Second)
+		rupaResetQueue()
+		rupaQueueCfg = prevCfg
+	})
+}
+
+func TestRupaObserveNoBloqueaConDescargaBloqueada(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaQueueTestReset(t)
+	rupaResetObserveForTest(t)
+	freezeRupaDebounce(t)
+
+	prevDownload := rupaDownloadSubFn
+	block := make(chan struct{})
+	released := false
+	rupaDownloadSubFn = func(*core.Context, *waE2E.Message) ([]byte, error) {
+		<-block
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		rupaDownloadSubFn = prevDownload
+		if !released {
+			close(block)
+		}
+	})
+	_ = rupaSetSetting(db, "dms", true)
+
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: types.NewJID("584000000001", types.DefaultUserServer), Sender: types.NewJID("584000000001", types.DefaultUserServer)}, ID: "SLOW-1"},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")}},
+	}
+	start := time.Now()
+	rupaObserve(msg)
+	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+		t.Fatalf("rupaObserve bloqueó %v", elapsed)
+	}
+	close(block)
+	released = true
+	if !rupaWaitQueueIdle(10 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+}
+
+func TestRupaColaFIFOPorChat(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaQueueTestReset(t)
+	rupaQueueCfg.MaxDepth = 8
+	jid := "584000000001@s.whatsapp.net"
+	chatA := "1205@g.us"
+	chatB := "1206@g.us"
+	_ = rupaSetSetting(db, "dms", true)
+	_ = rupaSetChat(db, chatA, true)
+	_ = rupaSetChat(db, chatB, true)
+
+	var mu sync.Mutex
+	orderA := []string{}
+	decideCh := make(chan string, 16)
+	prevDecide := rupaDecide
+	t.Cleanup(func() { rupaDecide = prevDecide })
+	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
+		if strings.Contains(prompt, "MSG-A-") {
+			idx := strings.Index(prompt, "MSG-A-")
+			id := prompt[idx : idx+7]
+			mu.Lock()
+			orderA = append(orderA, id)
+			mu.Unlock()
+			decideCh <- id
+			time.Sleep(30 * time.Millisecond)
+		}
+		return rupaDecision{Action: "ignore"}, nil
+	}
+
+	job := func(chat, line string) *rupaJob {
+		cj, _ := types.ParseJID(chat)
+		sj, _ := types.ParseJID(jid)
+		return &rupaJob{Ctx: &core.Context{Message: &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: cj, Sender: sj}}, Message: &waE2E.Message{Conversation: proto.String(line)}}},
+			Respond: true,
+			Pending: &rupaPending{Chat: cj, Sender: sj, Lines: []string{line}},
+		}
+	}
+	q := rupaGetQueue()
+	for _, line := range []string{"MSG-A-1", "MSG-A-2", "MSG-A-3"} {
+		if !q.enqueue(job(chatA, line)) {
+			t.Fatalf("no encoló %s", line)
+		}
+	}
+	// Chats distintos avanzan mientras A está ocupado.
+	if !q.enqueue(job(chatB, "MSG-B-1")) {
+		t.Fatal("no encoló B")
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		mu.Lock()
+		n := len(orderA)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		select {
+		case <-decideCh:
+		case <-deadline:
+			mu.Lock()
+			got := append([]string(nil), orderA...)
+			mu.Unlock()
+			t.Fatalf("no procesó todo A: %v", got)
+		}
+	}
+	mu.Lock()
+	got := append([]string(nil), orderA...)
+	mu.Unlock()
+	want := []string{"MSG-A-1", "MSG-A-2", "MSG-A-3"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("orden A=%v, esperaba FIFO %v", got, want)
+		}
+	}
+	if !rupaWaitQueueIdle(10 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+}
+
+func TestRupaColaSaturadaDescartaYBarre(t *testing.T) {
+	_, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaQueueTestReset(t)
+	rupaQueueCfg.MaxDepth = 1
+	rupaQueueCfg.MaxChats = 2
+	block := make(chan struct{})
+	prevRun := rupaRunJobFn
+	rupaQueueMu.Lock()
+	rupaRunJobFn = func(*rupaJob) { <-block }
+	rupaQueueMu.Unlock()
+	t.Cleanup(func() {
+		rupaQueueMu.Lock()
+		rupaRunJobFn = prevRun
+		rupaQueueMu.Unlock()
+		close(block)
+	})
+	q := rupaGetQueue()
+	chat := types.NewJID("1205", types.GroupServer)
+	if !q.enqueue(&rupaJob{Respond: true, Pending: &rupaPending{Chat: chat}}) {
+		t.Fatal("primer job rechazado")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		q.mu.Lock()
+		active := q.queues[chat.String()] != nil && q.queues[chat.String()].active
+		q.mu.Unlock()
+		if active || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !q.enqueue(&rupaJob{Respond: true, Pending: &rupaPending{Chat: chat}}) {
+		t.Fatal("segundo job (en cola) rechazado")
+	}
+	if q.enqueue(&rupaJob{Respond: true, Pending: &rupaPending{Chat: chat}}) {
+		t.Fatal("tercer job debía descartarse por profundidad")
+	}
+	if !q.enqueue(&rupaJob{Respond: true, Pending: &rupaPending{Chat: types.NewJID("1206", types.GroupServer)}}) {
+		t.Fatal("otro chat debía aceptarse")
+	}
+	if q.enqueue(&rupaJob{Respond: true, Pending: &rupaPending{Chat: types.NewJID("1207", types.GroupServer)}}) {
+		t.Fatal("tercer chat debía descartarse por máximo de colas")
+	}
+	q.mu.Lock()
+	for _, cq := range q.queues {
+		cq.active = false
+		cq.jobs = nil
+		cq.last = time.Now().Add(-time.Hour)
+	}
+	q.mu.Unlock()
+	q.sweep(time.Now())
+	queues, pending := q.stats()
+	if queues != 0 || pending != 0 {
+		t.Fatalf("sweep no limpió: queues=%d pending=%d", queues, pending)
+	}
+	if !rupaWaitQueueIdle(10 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+}
+
+func TestRupaBudgetLockSinFugas(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	prevHook, prevHard, prevStart := rupaBudgetHook, rupaHardCap.Load(), rupaPruneStart.Load()
+	prevNow := rupaBudgetNow
+	t.Cleanup(func() {
+		rupaBudgetMu.Lock()
+		rupaBudgetHook = prevHook
+		rupaBudgetLast = time.Time{}
+		rupaBudgetMu.Unlock()
+		rupaBudgetNow = prevNow
+		rupaHardCap.Store(prevHard)
+		rupaPruneStart.Store(prevStart)
+	})
+	rupaHardCap.Store(512 * 1024)
+	rupaPruneStart.Store(256 * 1024)
+	rupaBudgetMu.Lock()
+	rupaBudgetLast = time.Time{}
+	rupaBudgetMu.Unlock()
+	for i := 0; i < 12; i++ {
+		if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,embedding,created) VALUES(?,?,?,?,?,?)`,
+			"584000000002@s.whatsapp.net", "1206@g.us", fmt.Sprintf("relleno %d", i), 2, make([]byte, 2048), time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var calls atomic.Int64
+	rupaBudgetHook = func(d *sql.DB) {
+		calls.Add(1)
+		if calls.Load()%3 == 0 {
+			panic("fallo simulado del hook")
+		}
+		rupaBudgetCheck(d)
+	}
+	rupaBudgetNow = func() time.Time { return time.Unix(0, calls.Load()*int64(time.Second)) }
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() { _ = recover() }()
+			rupaAddMemory(db, "584000000001@s.whatsapp.net", "1205@g.us", fmt.Sprintf("memoria %d banco", i), 3, make([]byte, 1024))
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("posible deadlock en rupaBudgetMu")
+	}
+	if !rupaBudgetMu.TryLock() {
+		t.Fatal("rupaBudgetMu quedó tomado tras panic")
+	}
+	rupaBudgetMu.Unlock()
+	if calls.Load() == 0 {
+		t.Fatal("el hook no se ejecutó")
+	}
+}
+
+func TestRupaMaintainStorageVacuumCooldownYDisco(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	prevStart, prevStop := rupaPruneStart.Load(), rupaPruneStop.Load()
+	prevGap, prevNow, prevDisk, prevExec := rupaVacuumGap, rupaVacuumNow, rupaVacuumDiskFn, rupaVacuumExec
+	t.Cleanup(func() {
+		rupaPruneStart.Store(prevStart)
+		rupaPruneStop.Store(prevStop)
+		rupaVacuumMu.Lock()
+		rupaVacuumGap, rupaVacuumNow, rupaVacuumDiskFn, rupaVacuumExec = prevGap, prevNow, prevDisk, prevExec
+		rupaVacuumLast = time.Time{}
+		rupaVacuumMu.Unlock()
+	})
+	rupaPruneStart.Store(160 * 1024)
+	rupaPruneStop.Store(120 * 1024)
+	now := time.Unix(1000, 0)
+	rupaVacuumMu.Lock()
+	rupaVacuumGap = 6 * time.Hour
+	rupaVacuumNow = func() time.Time { return now }
+	rupaVacuumDiskFn = func(string) (int64, error) { return 1 << 30, nil }
+	rupaVacuumLast = time.Time{}
+	rupaVacuumMu.Unlock()
+	var execs atomic.Int64
+	rupaVacuumExec = func(d *sql.DB) error {
+		execs.Add(1)
+		_, err := d.Exec(`VACUUM`)
+		return err
+	}
+
+	dir := rupaStickersDir()
+	_ = os.MkdirAll(dir, 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "big.webp"), make([]byte, 4096), 0o600)
+	for i := 0; i < 20; i++ {
+		if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,embedding,created) VALUES(?,?,?,?,?,?)`,
+			"584000000001@s.whatsapp.net", "1205@g.us", fmt.Sprintf("memoria temporal %d", i), 2, make([]byte, 4096), time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rupaMaintainStorage(db, false); err != nil {
+		t.Fatalf("poda 1: %v", err)
+	}
+	if execs.Load() != 1 {
+		t.Fatalf("primer VACUUM execs=%d", execs.Load())
+	}
+	_ = os.WriteFile(filepath.Join(dir, "big2.webp"), make([]byte, 4096), 0o600)
+	for i := 0; i < 20; i++ {
+		if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,embedding,created) VALUES(?,?,?,?,?,?)`,
+			"584000000001@s.whatsapp.net", "1205@g.us", fmt.Sprintf("memoria temporal 2-%d", i), 2, make([]byte, 4096), time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rupaMaintainStorage(db, false); err != nil {
+		t.Fatalf("poda 2: %v", err)
+	}
+	if execs.Load() != 1 {
+		t.Fatalf("cooldown no respetado: execs=%d", execs.Load())
+	}
+
+	now = now.Add(7 * time.Hour)
+	rupaVacuumMu.Lock()
+	rupaVacuumDiskFn = func(string) (int64, error) { return 1, nil }
+	rupaVacuumMu.Unlock()
+	_ = os.WriteFile(filepath.Join(dir, "big3.webp"), make([]byte, 4096), 0o600)
+	for i := 0; i < 20; i++ {
+		if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,embedding,created) VALUES(?,?,?,?,?,?)`,
+			"584000000001@s.whatsapp.net", "1205@g.us", fmt.Sprintf("memoria temporal 3-%d", i), 2, make([]byte, 4096), time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rupaMaintainStorage(db, false); err != nil {
+		t.Fatalf("poda 3: %v", err)
+	}
+	if execs.Load() != 1 {
+		t.Fatalf("sin espacio libre ejecutó VACUUM: execs=%d", execs.Load())
+	}
+}
+
+func TestUnreadYRupaNoDuplicanTranscripcion(t *testing.T) {
+	runs := 0
+	var mu sync.Mutex
+	fn := func() (string, error) {
+		mu.Lock()
+		runs++
+		mu.Unlock()
+		time.Sleep(30 * time.Millisecond)
+		return "texto único", nil
+	}
+	chat := types.NewJID("584000000001", types.DefaultUserServer)
+	msg := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat}, ID: "AUD-1"}}
+	audio := &waE2E.AudioMessage{MediaKey: []byte("clave")}
+
+	unreadTransMu.Lock()
+	prevCache := unreadTransCache
+	unreadTransCache = map[string]*unreadTransEntry{}
+	unreadTransMu.Unlock()
+	t.Cleanup(func() {
+		unreadTransMu.Lock()
+		unreadTransCache = prevCache
+		unreadTransMu.Unlock()
+	})
+
+	results := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		go func() {
+			text, err := unreadTranscribeSharedFn(msg, audio, fn)
+			if err != nil {
+				results <- "ERR:" + err.Error()
+				return
+			}
+			results <- text
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		select {
+		case got := <-results:
+			if got != "texto único" {
+				t.Fatalf("resultado=%q", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout esperando transcripción compartida")
+		}
+	}
+	mu.Lock()
+	n := runs
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("transcripción ejecutada %d veces, esperaba 1", n)
+	}
+	// .unread sigue funcionando: el historial y el comando manual no dependen de la caché.
+	unreadMu.Lock()
+	prevHist := unreadHistory
+	unreadHistory = map[string][]unreadEntry{"1205@g.us": {{Text: "hola", Sender: "Ana", T: 1}}}
+	unreadMu.Unlock()
+	t.Cleanup(func() {
+		unreadMu.Lock()
+		unreadHistory = prevHist
+		unreadMu.Unlock()
+	})
+	prevSum := unreadSummarizeFn
+	unreadSummarizeFn = func(string, string) (string, error) { return "resumen", nil }
+	prevURL, prevKey := llmServerURL, llmServerKey
+	llmServerURL = func() string { return "http://127.0.0.1" }
+	llmServerKey = func() string { return "test-key" }
+	t.Cleanup(func() {
+		unreadSummarizeFn = prevSum
+		llmServerURL, llmServerKey = prevURL, prevKey
+	})
+	c := &rupaCapture{}
+	uctx := rupaCtx(c, "1205@g.us", "unread")
+	uctx.Args = []string{"10"}
+	if err := (Unread{}).Handle(uctx); err != nil {
+		t.Fatalf(".unread error: %v", err)
+	}
+	if len(c.texts) != 1 || !strings.Contains(c.texts[0], "resumen") {
+		t.Fatalf(".unread no respondió: %#v", c.texts)
 	}
 }

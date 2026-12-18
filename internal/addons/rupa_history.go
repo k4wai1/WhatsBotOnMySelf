@@ -296,6 +296,22 @@ func rupaTranscribe(data []byte, seconds uint32) string {
 	return strings.TrimSpace(text)
 }
 
+// rupaTranscribeMsg comparte la transcripción con unread cuando el mensaje
+// tiene ID: un solo consumidor descarga/transcribe y el resto reutiliza.
+func rupaTranscribeMsg(msg *events.Message, audio *waE2E.AudioMessage, data []byte, seconds uint32) string {
+	fail := fmt.Sprintf("[NOTA DE VOZ (%ds) — no se pudo transcribir el audio]", seconds)
+	if len(data) == 0 {
+		return fail
+	}
+	text, err := unreadTranscribeSharedFn(msg, audio, func() (string, error) {
+		return transTranscribir(data)
+	})
+	if err != nil || strings.TrimSpace(text) == "" {
+		return fail
+	}
+	return strings.TrimSpace(text)
+}
+
 func rupaVideoHasAudio(path string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -379,7 +395,7 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 		text = "[STICKER]: " + rupaVisionDescribe(stickerBytes, rupaGetConfig().VisionStickerPrompt)
 	case plain.GetAudioMessage() != nil:
 		data := dl(plain)
-		trans := rupaTranscribeFn(data, plain.GetAudioMessage().GetSeconds())
+		trans := rupaTranscribeMsg(msg, plain.GetAudioMessage(), data, plain.GetAudioMessage().GetSeconds())
 		if strings.HasPrefix(trans, "[NOTA DE VOZ (") {
 			text = trans
 		} else {

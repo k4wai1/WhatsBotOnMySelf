@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +41,48 @@ type rupaPending struct {
 	Timer    *time.Timer
 }
 
+// rupaJob es una unidad de trabajo por chat. El handler de whatsmeow solo crea
+// jobs ligeros; descargas, visión, transcripción, S1 y S2 los ejecuta un worker.
+type rupaJob struct {
+	Ctx       *core.Context
+	Forced    bool
+	Enabled   bool
+	IsStatus  bool
+	StatusDB  *sql.DB
+	StatusMsg *events.Message
+	Respond   bool
+	Pending   *rupaPending
+}
+
+type rupaChatQueue struct {
+	jobs   []*rupaJob
+	active bool
+	last   time.Time
+}
+
+const (
+	rupaQueueDefaultMaxChats = 200
+	rupaQueueDefaultMaxDepth = 8
+	rupaQueueDefaultWorkers  = 2
+	rupaQueueIdleTTL         = 10 * time.Minute
+	rupaQueueMaxWorkersLimit = 8
+)
+
+type rupaQueueManager struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	queues   map[string]*rupaChatQueue
+	closed   bool
+	maxChats int
+	maxDepth int
+	workers  int
+	idleTTL  time.Duration
+	sem      chan struct{}
+	semCap   int
+	done     chan struct{}
+	wg       sync.WaitGroup
+}
+
 var (
 	rupaMu        sync.Mutex
 	rupaPendingM  = map[string]*rupaPending{}
@@ -50,7 +94,347 @@ var (
 	rupaRuns      = map[string]context.CancelFunc{}
 	rupaRunIDs    = map[string]uint64{}
 	rupaRunSeq    uint64
+	rupaQueue     *rupaQueueManager
+	rupaQueueMu   sync.Mutex
+	rupaQueueCfg  = struct {
+		MaxChats int
+		MaxDepth int
+		Workers  int
+		IdleTTL  time.Duration
+	}{rupaQueueDefaultMaxChats, rupaQueueDefaultMaxDepth, rupaQueueDefaultWorkers, rupaQueueIdleTTL}
+	rupaRunJobFn func(*rupaJob)
 )
+
+var rupaHeavySem = make(chan struct{}, 1)
+
+func rupaHeavyAcquire() func() {
+	select {
+	case rupaHeavySem <- struct{}{}:
+	default:
+		rupaHeavySem <- struct{}{}
+	}
+	return func() { <-rupaHeavySem }
+}
+
+func rupaRunJob(job *rupaJob) {
+	if job == nil {
+		return
+	}
+	if job.IsStatus {
+		if job.StatusDB != nil && job.StatusMsg != nil {
+			rupaObserveStatus(job.StatusDB, job.StatusMsg)
+		}
+		return
+	}
+	if job.Respond {
+		if job.Ctx == nil || job.Pending == nil {
+			return
+		}
+		release := rupaHeavyAcquire()
+		rupaRespond(job.Ctx, job.Pending)
+		release()
+		return
+	}
+	if job.Ctx == nil || job.Ctx.Message == nil {
+		return
+	}
+	db := rupaCurrentDB()
+	if db == nil {
+		return
+	}
+	msg := job.Ctx.Message
+	download := func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSubFn(job.Ctx, m) }
+	line, stickerBytes := rupaBuildLine(job.Ctx, msg, download)
+	if strings.TrimSpace(line) == "" {
+		return
+	}
+	if stickerBytes != nil && job.Enabled {
+		rupaCacheStickerCandidate(msg.Info.Chat.String(), stickerBytes)
+		rupaMaybeSteal(job.Ctx, db, msg)
+	}
+	rupaEnqueue(job.Ctx, line, job.Forced, strings.TrimSpace(core.ExtractText(rupaUnwrapMessage(msg.Message))))
+}
+
+var (
+	rupaJobMu          sync.Mutex
+	rupaJobCurrentChat string
+)
+
+func rupaQueueWorkers() int {
+	workers := rupaQueueCfg.Workers
+	if raw := strings.TrimSpace(os.Getenv("RUPA_QUEUE_WORKERS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			workers = n
+		}
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > rupaQueueMaxWorkersLimit {
+		workers = rupaQueueMaxWorkersLimit
+	}
+	return workers
+}
+
+func rupaQueueMaxChats() int {
+	if raw := strings.TrimSpace(os.Getenv("RUPA_QUEUE_MAX_CHATS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return rupaQueueCfg.MaxChats
+}
+
+func rupaQueueMaxDepth() int {
+	if raw := strings.TrimSpace(os.Getenv("RUPA_QUEUE_MAX_DEPTH")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return rupaQueueCfg.MaxDepth
+}
+
+func rupaGetQueue() *rupaQueueManager {
+	if rupaRunJobFn == nil {
+		rupaRunJobFn = rupaRunJob
+	}
+	rupaQueueMu.Lock()
+	defer rupaQueueMu.Unlock()
+	if rupaQueue == nil || rupaQueue.closed {
+		q := &rupaQueueManager{
+			queues:   map[string]*rupaChatQueue{},
+			maxChats: rupaQueueMaxChats(),
+			maxDepth: rupaQueueMaxDepth(),
+			workers:  rupaQueueWorkers(),
+			idleTTL:  rupaQueueCfg.IdleTTL,
+			semCap:   rupaQueueWorkers(),
+			done:     make(chan struct{}),
+		}
+		q.cond = sync.NewCond(&q.mu)
+		q.sem = make(chan struct{}, q.semCap)
+		q.wg.Add(q.workers)
+		for i := 0; i < q.workers; i++ {
+			go q.worker()
+		}
+		rupaQueue = q
+	}
+	return rupaQueue
+}
+
+func rupaResetQueue() {
+	rupaQueueMu.Lock()
+	old := rupaQueue
+	rupaQueue = nil
+	rupaQueueMu.Unlock()
+	if old != nil {
+		old.shutdown()
+	}
+}
+
+func (q *rupaQueueManager) shutdown() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	q.queues = map[string]*rupaChatQueue{}
+	q.cond.Broadcast()
+	q.mu.Unlock()
+	close(q.done)
+	q.wg.Wait()
+}
+
+func (q *rupaQueueManager) nextLocked() (*rupaJob, string) {
+	for {
+		if q.closed {
+			return nil, ""
+		}
+		best := ""
+		var bestQueue *rupaChatQueue
+		for chat, cq := range q.queues {
+			if cq.active || len(cq.jobs) == 0 {
+				continue
+			}
+			if bestQueue == nil || cq.last.Before(bestQueue.last) {
+				best, bestQueue = chat, cq
+			}
+		}
+		if bestQueue != nil {
+			job := bestQueue.jobs[0]
+			bestQueue.jobs = bestQueue.jobs[1:]
+			bestQueue.active = true
+			bestQueue.last = time.Now()
+			return job, best
+		}
+		q.cond.Wait()
+	}
+}
+
+func (q *rupaQueueManager) worker() {
+	defer q.wg.Done()
+	for {
+		q.mu.Lock()
+		job, chat := q.nextLocked()
+		q.mu.Unlock()
+		if job == nil {
+			return
+		}
+		select {
+		case q.sem <- struct{}{}:
+		case <-q.done:
+			q.finish(chat)
+			return
+		}
+		func() {
+			defer func() {
+				<-q.sem
+				if r := recover(); r != nil {
+					slog.Error("❌ [rupa] panic en worker", "error", r)
+				}
+				q.finish(chat)
+			}()
+			q.runJob(job)
+		}()
+	}
+}
+
+func (q *rupaQueueManager) runJob(job *rupaJob) {
+	rupaQueueMu.Lock()
+	fn := rupaRunJobFn
+	rupaQueueMu.Unlock()
+	if fn == nil {
+		fn = rupaRunJob
+	}
+	fn(job)
+}
+
+func (q *rupaQueueManager) finish(chat string) {
+	q.mu.Lock()
+	if cq := q.queues[chat]; cq != nil {
+		cq.active = false
+		cq.last = time.Now()
+	}
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
+// enqueue intenta añadir un job sin bloquear el event loop.
+func rupaJobChat(job *rupaJob) string {
+	if job == nil {
+		return ""
+	}
+	if job.Ctx != nil && job.Ctx.Message != nil {
+		return rupaNormalizeChatJIDString(job.Ctx.Message.Info.Chat.String())
+	}
+	if job.Pending != nil {
+		return rupaNormalizeChatJIDString(job.Pending.Chat.String())
+	}
+	if job.StatusMsg != nil {
+		return rupaNormalizeChatJIDString(job.StatusMsg.Info.Chat.String())
+	}
+	return ""
+}
+
+func (q *rupaQueueManager) enqueue(job *rupaJob) bool {
+	if job == nil {
+		return false
+	}
+	chat := rupaJobChat(job)
+	if chat == "" {
+		slog.Warn("rupa: job descartado", "motivo", "chat vacío")
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		slog.Warn("rupa: job descartado", "motivo", "cola cerrada", "chat", chat)
+		return false
+	}
+	cq := q.queues[chat]
+	if cq == nil {
+		if len(q.queues) >= q.maxChats {
+			q.sweepIdleLocked(time.Now(), 0)
+		}
+		if len(q.queues) >= q.maxChats {
+			slog.Warn("rupa: job descartado", "motivo", "máximo de colas activas", "chat", chat)
+			return false
+		}
+		cq = &rupaChatQueue{last: time.Now()}
+		q.queues[chat] = cq
+	}
+	if len(cq.jobs) >= q.maxDepth {
+		slog.Warn("rupa: job descartado", "motivo", "cola del chat llena", "chat", chat, "profundidad", len(cq.jobs))
+		cq.last = time.Now()
+		return false
+	}
+	cq.jobs = append(cq.jobs, job)
+	cq.last = time.Now()
+	q.cond.Signal()
+	return true
+}
+
+func (q *rupaQueueManager) sweepLocked(now time.Time, ttl time.Duration) {
+	for chat, cq := range q.queues {
+		if cq.active || len(cq.jobs) > 0 {
+			continue
+		}
+		if ttl == 0 || now.Sub(cq.last) > ttl {
+			delete(q.queues, chat)
+		}
+	}
+}
+
+func (q *rupaQueueManager) sweepIdleLocked(now time.Time, ttl time.Duration) {
+	q.sweepLocked(now, ttl)
+}
+
+func (q *rupaQueueManager) sweep(now time.Time) {
+	q.mu.Lock()
+	q.sweepLocked(now, q.idleTTL)
+	q.mu.Unlock()
+}
+
+func (q *rupaQueueManager) stats() (queues int, pending int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, cq := range q.queues {
+		pending += len(cq.jobs)
+	}
+	return len(q.queues), pending
+}
+
+// waitIdle espera a que no haya jobs pendientes ni colas activas.
+func (q *rupaQueueManager) waitIdle(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		q.mu.Lock()
+		n := len(q.queues)
+		busy := false
+		for _, cq := range q.queues {
+			if cq.active || len(cq.jobs) > 0 {
+				busy = true
+				break
+			}
+		}
+		q.mu.Unlock()
+		if n == 0 || !busy {
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return false
+}
+
+func rupaWaitQueueIdle(timeout time.Duration) bool {
+	rupaQueueMu.Lock()
+	q := rupaQueue
+	rupaQueueMu.Unlock()
+	if q == nil {
+		return true
+	}
+	return q.waitIdle(timeout)
+}
 
 func rupaInit(client *whatsmeow.Client, st *store.Store) error {
 	rupaEnsureConfig()
@@ -77,6 +461,9 @@ func rupaInit(client *whatsmeow.Client, st *store.Store) error {
 					}
 					rupaSweepHistory(time.Now())
 					rupaProactiveSweep(time.Now())
+					if q := rupaGetQueue(); q != nil {
+						q.sweep(time.Now())
+					}
 					rupaProactiveTick(db)
 				}
 			}()
@@ -238,7 +625,12 @@ func rupaCurrentStore() *store.Store {
 	return rupaStore
 }
 
+// rupaEnqueue agrupa la ráfaga por chat|remitente (debounce) y, al vencer,
+// encola la respuesta en la cola serializada del chat.
 func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
+	if ctx == nil || ctx.Message == nil {
+		return
+	}
 	chatJID := ctx.ChatJID().ToNonAD()
 	chat := rupaNormalizeChatJIDString(chatJID.String())
 	senderJID := ctx.SenderJID().ToNonAD()
@@ -281,10 +673,7 @@ func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
 		if cur == nil {
 			return
 		}
-		go func() {
-			defer func() { _ = recover() }()
-			rupaRespond(&ctxCopy, cur)
-		}()
+		rupaGetQueue().enqueue(&rupaJob{Ctx: &ctxCopy, Respond: true, Pending: cur})
 	})
 	rupaMu.Unlock()
 }
@@ -327,10 +716,7 @@ func rupaObserve(evt any) {
 		if !rupaSetting(db, "status", false) {
 			return
 		}
-		go func() {
-			defer func() { _ = recover() }()
-			rupaObserveStatus(db, msg)
-		}()
+		rupaGetQueue().enqueue(&rupaJob{IsStatus: true, StatusDB: db, StatusMsg: msg})
 		return
 	}
 
@@ -363,21 +749,18 @@ func rupaObserve(evt any) {
 		}
 	}
 
-	ctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
-	download := func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSubFn(ctx, m) }
-	line, stickerBytes := rupaBuildLine(ctx, msg, download)
-	if strings.TrimSpace(line) == "" {
+	rupaEnqueueMessage(msg, mentioned, enabled)
+
+}
+
+// rupaEnqueueMessage encola el trabajo pesado de un mensaje sin tocar red ni
+// reducir medios en el event loop de whatsmeow.
+func rupaEnqueueMessage(msg *events.Message, forced, enabled bool) {
+	if msg == nil || msg.Message == nil {
 		return
 	}
-	if stickerBytes != nil && enabled {
-		rupaCacheStickerCandidate(msg.Info.Chat.String(), stickerBytes)
-		go func() {
-			defer func() { _ = recover() }()
-			rupaMaybeSteal(ctx, db, msg)
-		}()
-	}
-	rupaEnqueue(ctx, line, mentioned, text)
-
+	ctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
+	rupaGetQueue().enqueue(&rupaJob{Ctx: ctx, Forced: forced, Enabled: enabled})
 }
 
 func wagoIsGroupJID(j types.JID) bool { return strings.HasSuffix(j.String(), "@g.us") }

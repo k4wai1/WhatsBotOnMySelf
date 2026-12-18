@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -27,6 +29,16 @@ const (
 	rupaStateTTL                 = 48 * time.Hour
 	rupaPruneProtectedImportance = 8
 	rupaStorageTargetPct         = 75
+	rupaVacuumCooldownDefault    = 6 * time.Hour
+)
+
+var (
+	rupaMaintainMu   sync.Mutex
+	rupaVacuumMu     sync.Mutex
+	rupaVacuumLast   time.Time
+	rupaVacuumGap    = rupaVacuumCooldownDefault
+	rupaVacuumNow    = time.Now
+	rupaVacuumDiskFn = rupaDiskFree
 )
 
 var (
@@ -663,6 +675,62 @@ func rupaDeleteOldMemories(db *sql.DB, bytesToFree int64) (int64, int, error) {
 	return freed, deleted, nil
 }
 
+// rupaDiskFree devuelve bytes libres en la partición del path.
+func rupaDiskFree(path string) (int64, error) {
+	dir := path
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		dir = filepath.Dir(path)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// rupaVacuumIfDue ejecuta VACUUM solo si pasó el cooldown y hay espacio libre
+// suficiente (tamaño actual de la DB + margen). No mantiene ningún lock
+// mientras VACUUM corre.
+func rupaVacuumIfDue(db *sql.DB) (bool, error) {
+	if db == nil {
+		return false, nil
+	}
+	rupaVacuumMu.Lock()
+	if !rupaVacuumLast.IsZero() && rupaVacuumNow().Sub(rupaVacuumLast) < rupaVacuumGap {
+		rupaVacuumMu.Unlock()
+		return false, nil
+	}
+	rupaVacuumLast = rupaVacuumNow()
+	rupaVacuumMu.Unlock()
+
+	path := rupaDBPath()
+	need := int64(0)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if info, err := os.Stat(path + suffix); err == nil {
+			need += info.Size()
+		}
+	}
+	need += need/10 + 1024*1024
+	free, err := rupaVacuumDiskFn(path)
+	if err != nil {
+		slogRupa("espacio libre para VACUUM", err)
+		return false, nil
+	}
+	if free < need {
+		slog.Warn("rupa: VACUUM omitido", "motivo", "espacio libre insuficiente", "libre", free, "necesario", need)
+		return false, nil
+	}
+	if err := rupaVacuumExec(db); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+var rupaVacuumExec = func(db *sql.DB) error {
+	_, err := db.Exec(`VACUUM`)
+	return err
+}
+
 // rupaMaintainStorage aplica retención determinista y mantiene el uso por
 // debajo del umbral configurado (soft_limit_mb, 90 MB por defecto), con
 // objetivo interno al 75% del umbral. Solo ejecuta WAL checkpoint/VACUUM cuando
@@ -671,8 +739,11 @@ func rupaMaintainStorage(db *sql.DB, force bool) (int64, error) {
 	if db == nil {
 		return 0, nil
 	}
-	rupaBudgetMu.Lock()
-	defer rupaBudgetMu.Unlock()
+	if !rupaMaintainMu.TryLock() {
+		_, _, total := rupaUsage(db)
+		return total, nil
+	}
+	defer rupaMaintainMu.Unlock()
 
 	limit, target := rupaStorageLimits()
 	now := time.Now().UnixMilli()
@@ -705,6 +776,7 @@ func rupaMaintainStorage(db *sql.DB, force bool) (int64, error) {
 		return total, nil
 	}
 
+	vacuumSkipped := false
 	for iter := 0; iter < 32 && total > limit; iter++ {
 		before := total
 		excess := total - target
@@ -729,8 +801,14 @@ func rupaMaintainStorage(db *sql.DB, force bool) (int64, error) {
 			if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 				slogRupa("checkpoint poda", err)
 			}
-			if _, err := db.Exec(`VACUUM`); err != nil {
-				return total, fmt.Errorf("rupa: VACUUM de poda: %w", err)
+			executed, err := rupaVacuumIfDue(db)
+			if err != nil {
+				slogRupa("VACUUM de poda", err)
+			}
+			if !executed {
+				vacuumSkipped = true
+				_, _, total = rupaUsage(db)
+				break
 			}
 		}
 		_, _, total = rupaUsage(db)
@@ -739,6 +817,10 @@ func rupaMaintainStorage(db *sql.DB, force bool) (int64, error) {
 		}
 	}
 	if total > limit {
+		if vacuumSkipped {
+			slog.Warn("rupa: poda incompleta sin VACUUM (espacio o cooldown)", "total", total, "limite", limit)
+			return total, nil
+		}
 		return total, fmt.Errorf("rupa supera el umbral de %d MB tras la poda: %d bytes",
 			limit/(1024*1024), total)
 	}
