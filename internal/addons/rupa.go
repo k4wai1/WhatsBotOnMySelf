@@ -39,6 +39,7 @@ type rupaPending struct {
 	Lines    []string
 	RawText  string
 	Forced   bool
+	Explicit bool
 	Reaction string
 	Timer    *time.Timer
 }
@@ -132,6 +133,9 @@ func rupaRunJob(job *rupaJob) {
 		if job.Ctx == nil || job.Pending == nil {
 			return
 		}
+		if !rupaPendingAllowed(rupaCurrentDB(), job.Pending) {
+			return
+		}
 		func() {
 			release := rupaHeavyAcquire()
 			defer release()
@@ -147,6 +151,14 @@ func rupaRunJob(job *rupaJob) {
 		return
 	}
 	msg := job.Ctx.Message
+	// En DMs la única fuente de verdad es dms=true: ni menciones ni citas
+	// pueden reactivar Rupa con dms=0. En grupos deshabilitados la mención
+	// sigue forzando la respuesta.
+	if !rupaChatAllowed(db, msg.Info.Chat) {
+		if !(wagoIsGroupJID(msg.Info.Chat) && job.Forced) {
+			return
+		}
+	}
 	download := func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSubFn(job.Ctx, m) }
 	line, stickerBytes := rupaBuildLine(job.Ctx, msg, download)
 	if strings.TrimSpace(line) == "" {
@@ -534,7 +546,7 @@ func (Rupa) Handle(ctx *core.Context) error {
 			}
 			_ = rupaSetSetting(db, "dms", enabled)
 			if !enabled {
-				rupaCancelChat(rupaNormalizeChatJIDString(ctx.ChatJID().String()))
+				rupaCancelDMs()
 			}
 			return ctx.SendText("✅ DMs de Rupa " + rupaOnOff(enabled) + ".")
 		case "status":
@@ -585,7 +597,7 @@ func (Rupa) Handle(ctx *core.Context) error {
 		}
 		return ctx.SendText(rupaHelp(ctx))
 	}
-	rupaEnqueue(ctx, raw, true, raw)
+	rupaEnqueueExplicit(ctx, raw, raw)
 	return nil
 }
 
@@ -639,6 +651,16 @@ func rupaCurrentStore() *store.Store {
 // rupaEnqueue agrupa la ráfaga por chat|remitente (debounce) y, al vencer,
 // encola la respuesta en la cola serializada del chat.
 func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
+	rupaEnqueueInternal(ctx, line, forced, rawText, false)
+}
+
+// rupaEnqueueExplicit encola una orden explícita del comando .rupa; solo estas
+// pueden responder en un DM con dms=0.
+func rupaEnqueueExplicit(ctx *core.Context, line string, rawText string) {
+	rupaEnqueueInternal(ctx, line, true, rawText, true)
+}
+
+func rupaEnqueueInternal(ctx *core.Context, line string, forced bool, rawText string, explicit bool) {
 	if ctx == nil || ctx.Message == nil {
 		return
 	}
@@ -657,6 +679,7 @@ func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
 		rupaPendingM[key] = p
 	}
 	p.Forced = p.Forced || forced
+	p.Explicit = p.Explicit || explicit
 	if rawText != "" {
 		p.RawText = rawText
 	}
@@ -684,9 +707,37 @@ func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
 		if cur == nil {
 			return
 		}
+		if !rupaPendingAllowed(rupaCurrentDB(), cur) {
+			return
+		}
 		rupaGetQueue().enqueue(&rupaJob{Ctx: &ctxCopy, Respond: true, Pending: cur})
 	})
 	rupaMu.Unlock()
+}
+
+// rupaCommandPrefixes reúne los prefijos del router vigente y los conocidos
+// de ambos bots (., ,, !, /) para que Rupa nunca interprete como chat un
+// comando destinado a otro bot.
+func rupaCommandPrefixes() []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, p := range []string{".", ",", "!", "/"} {
+		add(p)
+	}
+	if router := core.DefaultRouter(); router != nil && router.Prefixes != nil {
+		for _, p := range router.Prefixes() {
+			add(p)
+		}
+	}
+	return out
 }
 
 func rupaIsCommandText(text string) bool {
@@ -694,13 +745,7 @@ func rupaIsCommandText(text string) bool {
 	if t == "" {
 		return false
 	}
-	prefixes := []string{",", "!", "/"}
-	if router := core.DefaultRouter(); router != nil && router.Prefixes != nil {
-		if p := router.Prefixes(); len(p) > 0 {
-			prefixes = p
-		}
-	}
-	for _, p := range prefixes {
+	for _, p := range rupaCommandPrefixes() {
 		if p != "" && strings.HasPrefix(t, p) {
 			return true
 		}
@@ -736,12 +781,7 @@ func rupaObserve(evt any) {
 		return
 	}
 	chatKey := rupaNormalizeChatJIDString(msg.Info.Chat.String())
-	enabled := false
-	if isGroup {
-		enabled = rupaChatEnabled(db, chatKey)
-	} else {
-		enabled = rupaSetting(db, "dms", false)
-	}
+	enabled := rupaChatAllowed(db, msg.Info.Chat)
 	plain := rupaUnwrapMessage(msg.Message)
 	if plain == nil {
 		return
@@ -751,7 +791,8 @@ func rupaObserve(evt any) {
 		return
 	}
 	mentioned := rupaMessageMentionsBot(plain, text)
-	if !enabled && !mentioned {
+	// En DMs con dms=0 no hay bypass posible (ni mención, ni cita, ni dueño).
+	if !enabled && (!isGroup || !mentioned) {
 		return
 	}
 	if msg.Info.ID != "" {
@@ -782,6 +823,34 @@ func rupaIsDMChat(chat types.JID) bool {
 		return false
 	}
 	return chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer
+}
+
+// rupaDMsEnabled es la única fuente de verdad para DMs: fail-closed si la
+// clave falta, vale 0 o la lectura de SQLite falla.
+func rupaDMsEnabled(db *sql.DB) bool {
+	if db == nil {
+		return false
+	}
+	var v int
+	if err := db.QueryRow(`SELECT value FROM rupa_settings WHERE key=?`, "dms").Scan(&v); err != nil {
+		return false
+	}
+	return v != 0
+}
+
+// rupaChatAllowed centraliza si Rupa puede atender un chat: DMs exigen
+// dms=true; grupos exigen estar activados; cualquier otro chat se rechaza.
+func rupaChatAllowed(db *sql.DB, chat types.JID) bool {
+	if db == nil {
+		return false
+	}
+	if rupaIsDMChat(chat) {
+		return rupaDMsEnabled(db)
+	}
+	if wagoIsGroupJID(chat) {
+		return rupaChatEnabled(db, rupaNormalizeChatJIDString(chat.String()))
+	}
+	return false
 }
 
 func rupaMessageHasViewOnce(msg *waE2E.Message) bool {
@@ -1139,7 +1208,10 @@ Si necesitas memoria, estados vigentes o stickers, elige action:"tool" con tool_
 
 func rupaRespond(ctx *core.Context, p *rupaPending) {
 	db := rupaCurrentDB()
-	if db == nil || len(p.Lines) == 0 {
+	if db == nil || p == nil || len(p.Lines) == 0 {
+		return
+	}
+	if !rupaPendingAllowed(db, p) {
 		return
 	}
 	runCtx, release := rupaRegisterRun(p.Chat.String())
@@ -1229,6 +1301,44 @@ func rupaCancelChat(chat string) {
 	rupaMu.Unlock()
 }
 
+func rupaIsDMChatString(chat string) bool {
+	j, err := types.ParseJID(rupaNormalizeChatJIDString(chat))
+	if err != nil {
+		return false
+	}
+	return rupaIsDMChat(j)
+}
+
+// rupaCancelDMs cancela corridas y debounces pendientes de todos los DMs
+// (usado al ejecutar .rupa off dms).
+func rupaCancelDMs() {
+	rupaMu.Lock()
+	var cancels []context.CancelFunc
+	for chat, cancel := range rupaRuns {
+		if !rupaIsDMChatString(chat) {
+			continue
+		}
+		delete(rupaRuns, chat)
+		delete(rupaRunIDs, chat)
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+	}
+	for k, p := range rupaPendingM {
+		if p == nil || !rupaIsDMChat(p.Chat) {
+			continue
+		}
+		if p.Timer != nil {
+			p.Timer.Stop()
+		}
+		delete(rupaPendingM, k)
+	}
+	rupaMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
 func rupaRegisterRun(chat string) (context.Context, func()) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rupaMu.Lock()
@@ -1251,15 +1361,24 @@ func rupaRegisterRun(chat string) (context.Context, func()) {
 	}
 }
 
-func rupaSendAllowed(db *sql.DB, p *rupaPending, runCtx context.Context) bool {
-	if runCtx.Err() != nil {
+func rupaPendingAllowed(db *sql.DB, p *rupaPending) bool {
+	if p == nil || db == nil {
 		return false
 	}
-	if p.Forced {
-		return true
+	// Solo una orden explícita (.rupa <texto>) puede responder en un DM con
+	// dms=0; menciones, citas o proactivos jamás.
+	if p.Explicit {
+		return p.Forced
 	}
 	if wagoIsGroupJID(p.Chat) {
-		return rupaChatEnabled(db, p.Chat.String())
+		return p.Forced || rupaChatEnabled(db, p.Chat.String())
 	}
-	return rupaSetting(db, "dms", false)
+	return rupaDMsEnabled(db)
+}
+
+func rupaSendAllowed(db *sql.DB, p *rupaPending, runCtx context.Context) bool {
+	if runCtx != nil && runCtx.Err() != nil {
+		return false
+	}
+	return rupaPendingAllowed(db, p)
 }

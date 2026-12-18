@@ -338,7 +338,7 @@ func TestRupaForzadoResponde(t *testing.T) {
 	rupaDecide = func(context.Context, string) (rupaDecision, error) { return rupaDecision{Action: "ignore"}, nil }
 	c := &rupaCapture{}
 	ctx := rupaCtx(c, "584333333333@s.whatsapp.net", "rupa", "hola")
-	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, RawText: "hola", Forced: true})
+	rupaRespond(ctx, &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID(), Lines: []string{"hola"}, RawText: "hola", Forced: true, Explicit: true})
 	if len(c.texts) != 1 || c.texts[0] != "hola" {
 		t.Fatalf("textos=%#v", c.texts)
 	}
@@ -409,6 +409,7 @@ func TestRupaMeYStats(t *testing.T) {
 func TestRupaPerspectivaEnPrompt(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
+	_ = rupaSetChat(db, "1205@g.us", true)
 	rupaSetPerspective(db, "1205@g.us", "grupo de tecnología")
 	var seen string
 	rupaDecide = func(_ context.Context, prompt string) (rupaDecision, error) {
@@ -477,6 +478,7 @@ func TestRupaEstadosEnPrompt(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
 	_ = rupaSetSetting(db, "dms", true)
+	_ = rupaSetChat(db, "1205@g.us", true)
 	jid := "584444444444@s.whatsapp.net"
 	now := time.Now().UnixMilli()
 	if _, err := db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
@@ -578,8 +580,9 @@ func TestRupaPruneForzado(t *testing.T) {
 }
 
 func TestRupaDebounceRafaga(t *testing.T) {
-	_, cleanup := rupaSetup(t)
+	db, cleanup := rupaSetup(t)
 	defer cleanup()
+	_ = rupaSetSetting(db, "dms", true)
 	prevDebounce := rupaConfigData.Tuning.DebounceSeconds
 	rupaConfigData.Tuning.DebounceSeconds = 0.02
 	defer func() { rupaConfigData.Tuning.DebounceSeconds = prevDebounce }()
@@ -1237,6 +1240,7 @@ func TestRupaPromptS1OrdenUsuarioYDueno(t *testing.T) {
 
 	jid := "584333333333@s.whatsapp.net"
 	_ = rupaSetSetting(db, "dms", true)
+	_ = rupaSetChat(db, "1205@g.us", true)
 	rupaTouchUser(db, jid, "AliasVisible", 0)
 	var prompt string
 	rupaDecide = func(_ context.Context, p string) (rupaDecision, error) {
@@ -3316,5 +3320,372 @@ func TestRupaEstadoDesactivadoNoProcesaYDuplicado(t *testing.T) {
 		if strings.Contains(s, "expirado") {
 			t.Fatalf("ver_estados devolvió un estado expirado: %v", got)
 		}
+	}
+}
+
+// ─── DM fail-closed (dms=0) ────────────────────────────────────────────────
+
+func TestRupaDMSDesactivadoNoProcesa(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	rupaQueueTestReset(t)
+	freezeRupaDebounce(t)
+
+	prevClient := rupaClient
+	rupaClient = rupaTestClient(t, "580000000001", "580000000002")
+	t.Cleanup(func() { rupaClient = prevClient })
+
+	prevDecide, prevDL, prevVision, prevTrans := rupaDecide, rupaDownloadSubFn, rupaVision, rupaTranscribeFn
+	decideCalls, downloads, visions, transcribes := 0, 0, 0, 0
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		decideCalls++
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	rupaDownloadSubFn = func(*core.Context, *waE2E.Message) ([]byte, error) { downloads++; return []byte("media"), nil }
+	rupaVision = func(string, string) (string, error) { visions++; return "desc", nil }
+	rupaTranscribeFn = func([]byte, uint32) string { transcribes++; return "texto" }
+	t.Cleanup(func() {
+		rupaDecide, rupaDownloadSubFn, rupaVision, rupaTranscribeFn = prevDecide, prevDL, prevVision, prevTrans
+	})
+	t.Setenv("LLM_BASE_URL", "http://127.0.0.1")
+	t.Setenv("LLM_API_KEY", "k")
+	t.Setenv("DEEPSEEK_API_KEY", "")
+
+	if err := rupaSetSetting(db, "dms", false); err != nil {
+		t.Fatal(err)
+	}
+	sender := types.NewJID("584000000001", types.DefaultUserServer)
+	dmPN := types.NewJID("584000000001", types.DefaultUserServer)
+	dmLID := types.NewJID("160000000000001", types.HiddenUserServer)
+
+	msgs := []*events.Message{
+		{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dmPN, Sender: sender}, ID: "D1"},
+			Message: &waE2E.Message{Conversation: proto.String("hola")}},
+		{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dmLID, Sender: sender}, ID: "D2"},
+			Message: &waE2E.Message{Conversation: proto.String("hola lid")}},
+		{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dmPN, Sender: sender}, ID: "D3"},
+			Message: &waE2E.Message{Conversation: proto.String("@580000000001 hola")}},
+		{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dmPN, Sender: sender}, ID: "D4"},
+			Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text: proto.String("cita"),
+				ContextInfo: &waE2E.ContextInfo{
+					StanzaID:      proto.String("Q1"),
+					Participant:   proto.String("580000000001@s.whatsapp.net"),
+					QuotedMessage: &waE2E.Message{Conversation: proto.String("hola")},
+				},
+			}}},
+		{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dmPN, Sender: sender}, ID: "D5"},
+			Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")}}},
+		{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dmPN, Sender: sender}, ID: "D6"},
+			Message: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{Mimetype: proto.String("audio/ogg")}}},
+		{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dmPN, Sender: sender}, ID: "D7"},
+			Message: &waE2E.Message{StickerMessage: &waE2E.StickerMessage{Mimetype: proto.String("image/webp")}}},
+	}
+	stickerCount := func() int {
+		var n int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_stickers`).Scan(&n)
+		return n
+	}
+	for _, m := range msgs {
+		rupaObserve(m)
+	}
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+	if got := len(rupaTestPending(t)); got != 0 {
+		t.Fatalf("dms=0 dejó %d pendientes", got)
+	}
+	if decideCalls != 0 || downloads != 0 || visions != 0 || transcribes != 0 {
+		t.Fatalf("dms=0 procesó: decide=%d downloads=%d vision=%d transcribe=%d", decideCalls, downloads, visions, transcribes)
+	}
+	if stickerCount() != 0 {
+		t.Fatalf("dms=0 guardó stickers: %d", stickerCount())
+	}
+	if rupaTestHistoryEntries(t, dmPN.String()) != 0 || rupaTestHistoryEntries(t, dmLID.String()) != 0 {
+		t.Fatal("dms=0 escribió historial de DM")
+	}
+
+	// Proactivo tampoco debe evaluar ni disparar en DMs con dms=0.
+	if rupaProactiveChatEnabled(db, dmPN) || rupaProactiveChatEnabled(db, dmLID) {
+		t.Fatal("proactivo habilitado en DM con dms=0")
+	}
+	prevProactive := rupaConfigData.ProactiveEnabled
+	rupaConfigData.ProactiveEnabled = true
+	t.Cleanup(func() { rupaConfigData.ProactiveEnabled = prevProactive })
+	rupaHistoryMu.Lock()
+	prevHistory := rupaHistory
+	rupaHistory = map[string][]rupaHistoryEntry{
+		dmPN.String(): {{StanzaID: "H1", Author: sender.String(), Name: "Ana", Kind: "TEXTO", Content: "hola", At: time.Now()}},
+	}
+	rupaHistoryMu.Unlock()
+	t.Cleanup(func() {
+		rupaHistoryMu.Lock()
+		rupaHistory = prevHistory
+		rupaHistoryMu.Unlock()
+	})
+	rupaProactiveReset()
+	rupaProactiveTickAt(db, time.Now())
+	if decideCalls != 0 {
+		t.Fatalf("proactivo llamó a S1 en DM con dms=0: %d", decideCalls)
+	}
+}
+
+func TestRupaDMDesactivadoSinBypassDeMencionCitaODueno(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	rupaQueueTestReset(t)
+	freezeRupaDebounce(t)
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+
+	prevClient := rupaClient
+	rupaClient = rupaTestClient(t, "580000000001", "580000000002")
+	t.Cleanup(func() { rupaClient = prevClient })
+	prevDecide := rupaDecide
+	decideCalls := 0
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		decideCalls++
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	t.Cleanup(func() { rupaDecide = prevDecide })
+
+	_ = rupaSetSetting(db, "dms", false)
+	dm := types.NewJID("58412345678", types.DefaultUserServer)
+	owner := types.NewJID("58412345678", types.DefaultUserServer)
+	// Dueño citando/mencionando al bot: dms=0 debe seguir apagado.
+	rupaObserve(&events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: owner}, ID: "O1"},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("@580000000001 hola"),
+			ContextInfo: &waE2E.ContextInfo{
+				MentionedJID: []string{"580000000001@s.whatsapp.net"},
+			},
+		}},
+	})
+	rupaObserve(&events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: owner}, ID: "O2"},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("cita"),
+			ContextInfo: &waE2E.ContextInfo{
+				StanzaID:      proto.String("Q2"),
+				Participant:   proto.String("580000000001@s.whatsapp.net"),
+				QuotedMessage: &waE2E.Message{Conversation: proto.String("hola")},
+			},
+		}},
+	})
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+	if decideCalls != 0 {
+		t.Fatalf("dms=0 con mención/cita/dueño llamó a S1: %d", decideCalls)
+	}
+
+	// Los comandos explícitos .rupa ... siguen funcionando para el dueño.
+	c := &rupaCapture{}
+	onCtx := rupaPhase5Ctx(c, "1205@g.us", "58412345678@s.whatsapp.net", false, "on", "dms")
+	if err := (Rupa{}).Handle(onCtx); err != nil {
+		t.Fatal(err)
+	}
+	if !rupaDMsEnabled(db) {
+		t.Fatal(".rupa on dms no encendió los DMs")
+	}
+	offCtx := rupaPhase5Ctx(&rupaCapture{}, "1205@g.us", "58412345678@s.whatsapp.net", false, "off", "dms")
+	if err := (Rupa{}).Handle(offCtx); err != nil {
+		t.Fatal(err)
+	}
+	if rupaDMsEnabled(db) {
+		t.Fatal(".rupa off dms no apagó los DMs")
+	}
+}
+
+func TestRupaDMsFailClosed(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	dm := types.NewJID("584000000001", types.DefaultUserServer)
+
+	// Clave ausente: false aunque se pida default true.
+	if _, err := db.Exec(`DELETE FROM rupa_settings WHERE key='dms'`); err != nil {
+		t.Fatal(err)
+	}
+	if rupaDMsEnabled(db) {
+		t.Fatal("clave dms ausente debía ser false")
+	}
+	if rupaChatAllowed(db, dm) {
+		t.Fatal("rupaChatAllowed debía ser false sin clave dms")
+	}
+	if rupaSetting(db, "dms", true) != true {
+		t.Fatal("el helper genérico conserva su default; la fuente de verdad no")
+	}
+	if rupaPendingAllowed(db, &rupaPending{Chat: dm}) {
+		t.Fatal("pending sin clave dms debía rechazarse")
+	}
+
+	// Error de lectura SQLite (tabla inexistente / DB cerrada): false.
+	if _, err := db.Exec(`DROP TABLE rupa_settings`); err != nil {
+		t.Fatal(err)
+	}
+	if rupaDMsEnabled(db) || rupaChatAllowed(db, dm) {
+		t.Fatal("error SQLite debía ser fail-closed")
+	}
+	closed, err := sql.Open("sqlite", "file:"+t.TempDir()+"/closed.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closed.Close()
+	if rupaDMsEnabled(closed) || rupaChatAllowed(closed, dm) {
+		t.Fatal("DB cerrada debía ser fail-closed")
+	}
+	if rupaSendAllowed(closed, &rupaPending{Chat: dm, Forced: true}, context.Background()) {
+		t.Fatal("rupaSendAllowed debía ser false con DB cerrada")
+	}
+}
+
+func TestRupaDMSeApagaEnColaYDebounce(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	rupaQueueTestReset(t)
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+
+	prevDecide := rupaDecide
+	decideCalls := 0
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		decideCalls++
+		return rupaDecision{Action: "reply", Text: "no debía enviarse"}, nil
+	}
+	t.Cleanup(func() { rupaDecide = prevDecide })
+
+	dm := types.NewJID("584000000001", types.DefaultUserServer)
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, dm.String(), "rupa", "hola")
+	ctx.SendHook = func(m *waE2E.Message) error { c.texts = append(c.texts, messageText(m)); return nil }
+
+	// Delivered directo tras apagarse dms: no envía ni cuenta.
+	if err := rupaSetSetting(db, "dms", true); err != nil {
+		t.Fatal(err)
+	}
+	p := &rupaPending{Chat: dm, Sender: dm, Lines: []string{"hola"}}
+	if err := rupaSetSetting(db, "dms", false); err != nil {
+		t.Fatal(err)
+	}
+	rupaDeliver(ctx, db, p, rupaDecision{Action: "reply", Text: "hola"}, context.Background(), time.Now())
+	if len(c.texts) != 0 {
+		t.Fatalf("rupaDeliver envió con dms=0: %#v", c.texts)
+	}
+	if _, _, _, interactions := rupaUser(db, dm.String()); interactions != 0 {
+		t.Fatalf("rupaDeliver contó interacción con dms=0: %d", interactions)
+	}
+
+	// Job en cola (respond) al despertar con dms=0: no llama a S1 ni envía.
+	rupaRunJob(&rupaJob{Ctx: ctx, Respond: true, Pending: &rupaPending{Chat: dm, Sender: dm, Lines: []string{"hola"}}})
+	if decideCalls != 0 {
+		t.Fatalf("rupaRunJob llamó a S1 con dms=0: %d", decideCalls)
+	}
+
+	// Job observado (incluso forzado por mención) con dms=0: no construye línea ni descarga.
+	prevDL := rupaDownloadSubFn
+	downloads := 0
+	rupaDownloadSubFn = func(*core.Context, *waE2E.Message) ([]byte, error) { downloads++; return []byte("x"), nil }
+	t.Cleanup(func() { rupaDownloadSubFn = prevDL })
+	obsCtx := &core.Context{Client: rupaClient, Message: &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: "J1"},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")}},
+	}}
+	rupaRunJob(&rupaJob{Ctx: obsCtx, Forced: true})
+	if downloads != 0 {
+		t.Fatalf("job observado con dms=0 descargó: %d", downloads)
+	}
+
+	// .rupa off dms cancela debounce/cola pendiente de DMs.
+	_ = rupaSetSetting(db, "dms", true)
+	prevDeb := rupaConfigData.Tuning.DebounceSeconds
+	rupaConfigData.Tuning.DebounceSeconds = 5
+	t.Cleanup(func() { rupaConfigData.Tuning.DebounceSeconds = prevDeb })
+	rupaEnqueue(ctx, "uno", false, "uno")
+	rupaMu.Lock()
+	pendingBefore := len(rupaPendingM)
+	rupaMu.Unlock()
+	if pendingBefore == 0 {
+		t.Fatal("no se creó debounce pendiente")
+	}
+	offCtx := rupaPhase5Ctx(&rupaCapture{}, "1205@g.us", "58412345678@s.whatsapp.net", false, "off", "dms")
+	if err := (Rupa{}).Handle(offCtx); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(rupaTestPending(t)); got != 0 {
+		t.Fatalf("off dms no limpió debounces de DM: %d", got)
+	}
+}
+
+func TestRupaDMsActivadosSigueFuncionando(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	rupaQueueTestReset(t)
+
+	prevClient := rupaClient
+	rupaClient = rupaTestClient(t, "580000000001", "580000000002")
+	t.Cleanup(func() { rupaClient = prevClient })
+	prevDecide := rupaDecide
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		return rupaDecision{Action: "reply", Text: "respuesta dm"}, nil
+	}
+	t.Cleanup(func() { rupaDecide = prevDecide })
+
+	_ = rupaSetSetting(db, "dms", true)
+	dm := types.NewJID("584000000001", types.DefaultUserServer)
+	sender := types.NewJID("584000000001", types.DefaultUserServer)
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, dm.String(), "rupa", "hola")
+	ctx.Message.Info.Sender = sender
+	ctx.Message.Info.ID = "DM-OK-1"
+	var textMu sync.Mutex
+	ctx.SendHook = func(m *waE2E.Message) error {
+		textMu.Lock()
+		c.texts = append(c.texts, messageText(m))
+		textMu.Unlock()
+		return nil
+	}
+	rupaEnqueue(ctx, "hola", false, "hola")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		textMu.Lock()
+		n := len(c.texts)
+		textMu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+	textMu.Lock()
+	texts := append([]string(nil), c.texts...)
+	textMu.Unlock()
+	if len(texts) == 0 || texts[0] != "respuesta dm" {
+		t.Fatalf("dms=1 no respondió: %#v", texts)
+	}
+	_, _, _, interactions := rupaUser(db, dm.String())
+	if interactions != 1 {
+		t.Fatalf("interacciones=%d, esperaba 1", interactions)
+	}
+
+	// Grupos siguen dependiendo de chat:<jid>; otros prefijos no se observan como chat.
+	if rupaChatAllowed(db, dm) != true {
+		t.Fatal("DM con dms=1 debía estar permitido")
+	}
+	group := types.NewJID("1205", types.GroupServer)
+	if rupaChatAllowed(db, group) {
+		t.Fatal("grupo desactivado no debía estar permitido")
+	}
+	for _, text := range []string{"!help", ",dado", "/rupa", ".rupa on dms"} {
+		if !rupaIsCommandText(text) {
+			t.Fatalf("prefijo de comando no detectado en %q", text)
+		}
+	}
+	if rupaIsCommandText("hola normal") {
+		t.Fatal("texto normal detectado como comando")
 	}
 }

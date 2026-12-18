@@ -58,13 +58,7 @@ func rupaProactiveChatEnabled(db *sql.DB, chat types.JID) bool {
 	if chat.String() == types.StatusBroadcastJID.String() {
 		return false
 	}
-	if wagoIsGroupJID(chat) {
-		return rupaChatEnabled(db, chat.String())
-	}
-	if !rupaIsDMChat(chat) {
-		return false
-	}
-	return rupaSetting(db, "dms", false)
+	return rupaChatAllowed(db, chat)
 }
 
 func rupaProactiveCollectDefault(db *sql.DB, since time.Time) []rupaProactiveSignal {
@@ -402,6 +396,9 @@ func rupaVoiceMinDelay() time.Duration { return rupaVoiceMinWait }
 
 func rupaDeliver(ctx *core.Context, db *sql.DB, p *rupaPending, decision rupaDecision, runCtx context.Context, start time.Time) {
 	if decision.Action == "tool" || decision.Action == "ignore" {
+		return
+	}
+	if !rupaSendAllowed(db, p, runCtx) {
 		return
 	}
 	chatKey := rupaNormalizeChatJIDString(p.Chat.String())
