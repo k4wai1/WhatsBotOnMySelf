@@ -62,7 +62,15 @@ type helpSource struct {
 
 // helpIsAnalyzed indica qué archivos se envían a DeepSeek.
 func helpIsAnalyzed(name string) bool {
-	return strings.HasSuffix(name, ".go") && name != "help.go" && !strings.HasSuffix(name, "_test.go")
+	if !strings.HasSuffix(name, ".go") || name == "help.go" || strings.HasSuffix(name, "_test.go") {
+		return false
+	}
+	// En el binario de wsboms (sin -tags rupa) el addon Rupa no existe:
+	// no debe analizarse ni quedar huérfano en la caché de ayuda.
+	if !rupaBuildEnabled && strings.HasPrefix(name, "rupa") {
+		return false
+	}
+	return true
 }
 
 // helpSources devuelve las fuentes a analizar: el directorio alternativo

@@ -1,3 +1,5 @@
+//go:build rupa
+
 package addons
 
 import (
@@ -110,6 +112,34 @@ var (
 
 var rupaHeavySem = make(chan struct{}, 1)
 
+var (
+	rupaNow          = time.Now
+	rupaStartupGrace = 20 * time.Second
+	rupaStartupMu    sync.Mutex
+	rupaIgnoreBefore time.Time
+)
+
+// rupaArmStartupGrace descarta los mensajes en cola que WhatsApp entrega al
+// conectar durante unos segundos, para no responder backlog antiguo al
+// arrancar. Los comandos explícitos (.rupa) no pasan por este filtro.
+func rupaArmStartupGrace() {
+	rupaStartupMu.Lock()
+	rupaIgnoreBefore = rupaNow().Add(rupaStartupGrace)
+	rupaStartupMu.Unlock()
+}
+
+func rupaInStartupGrace() bool {
+	rupaStartupMu.Lock()
+	defer rupaStartupMu.Unlock()
+	return !rupaIgnoreBefore.IsZero() && rupaNow().Before(rupaIgnoreBefore)
+}
+
+func rupaClearStartupGrace() {
+	rupaStartupMu.Lock()
+	rupaIgnoreBefore = time.Time{}
+	rupaStartupMu.Unlock()
+}
+
 func rupaHeavyAcquire() func() {
 	select {
 	case rupaHeavySem <- struct{}{}:
@@ -124,7 +154,7 @@ func rupaRunJob(job *rupaJob) {
 		return
 	}
 	if job.IsStatus {
-		if job.StatusDB != nil && job.StatusMsg != nil {
+		if job.StatusDB != nil && job.StatusMsg != nil && rupaSetting(job.StatusDB, "status", false) {
 			rupaObserveStatus(job.StatusDB, job.StatusMsg)
 		}
 		return
@@ -335,6 +365,35 @@ func (q *rupaQueueManager) finish(chat string) {
 	q.mu.Unlock()
 }
 
+func (q *rupaQueueManager) dropDMQueues() {
+	q.mu.Lock()
+	for chat, cq := range q.queues {
+		if !rupaIsDMChatString(chat) {
+			continue
+		}
+		if !cq.active {
+			delete(q.queues, chat)
+		} else {
+			cq.jobs = nil
+		}
+	}
+	q.mu.Unlock()
+}
+
+// dropChat descarta trabajos en cola de un chat; si hay uno activo, su
+// contexto de ejecución se cancela aparte con rupaCancelChat.
+func (q *rupaQueueManager) dropChat(chat string) {
+	q.mu.Lock()
+	if cq := q.queues[chat]; cq != nil {
+		if !cq.active {
+			delete(q.queues, chat)
+		} else {
+			cq.jobs = nil
+		}
+	}
+	q.mu.Unlock()
+}
+
 // enqueue intenta añadir un job sin bloquear el event loop.
 func rupaJobChat(job *rupaJob) string {
 	if job == nil {
@@ -463,6 +522,7 @@ func rupaInit(client *whatsmeow.Client, st *store.Store) error {
 	rupaStoreDB = db
 	rupaStore = st
 	rupaMu.Unlock()
+	rupaArmStartupGrace()
 
 	go func() {
 		ticker := time.NewTicker(rupaHeartbeat)
@@ -754,6 +814,13 @@ func rupaIsCommandText(text string) bool {
 }
 
 func rupaObserve(evt any) {
+	if _, ok := evt.(*events.Connected); ok {
+		rupaArmStartupGrace()
+		return
+	}
+	if rupaInStartupGrace() {
+		return
+	}
 	msg, ok := evt.(*events.Message)
 	if !ok || msg == nil || msg.Message == nil {
 		return
@@ -998,6 +1065,9 @@ func rupaMessageMentionsBot(plain *waE2E.Message, text string) bool {
 
 func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	if db == nil || msg == nil || msg.Message == nil {
+		return
+	}
+	if !rupaSetting(db, "status", false) {
 		return
 	}
 	if msg.Info.IsFromMe || msg.IsViewOnce || msg.IsViewOnceV2 || msg.IsViewOnceV2Extension || msg.IsEdit {
@@ -1299,6 +1369,12 @@ func rupaCancelChat(chat string) {
 		}
 	}
 	rupaMu.Unlock()
+	rupaQueueMu.Lock()
+	q := rupaQueue
+	rupaQueueMu.Unlock()
+	if q != nil {
+		q.dropChat(chat)
+	}
 }
 
 func rupaIsDMChatString(chat string) bool {
@@ -1336,6 +1412,12 @@ func rupaCancelDMs() {
 	rupaMu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
+	}
+	rupaQueueMu.Lock()
+	q := rupaQueue
+	rupaQueueMu.Unlock()
+	if q != nil {
+		q.dropDMQueues()
 	}
 }
 

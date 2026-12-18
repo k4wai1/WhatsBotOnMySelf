@@ -65,7 +65,6 @@ func TestRegistroSinComandosDuplicados(t *testing.T) {
 		Prefix{},
 		Qr{},
 		Reaction{},
-		Rupa{},
 		Rem{},
 		Resume{},
 		Rm{},
@@ -88,6 +87,10 @@ func TestRegistroSinComandosDuplicados(t *testing.T) {
 		Voz{},
 		Wallpaper{},
 		Xst{},
+	}
+
+	if a := rupaRegistryAddon(); a != nil {
+		addons = append(addons, a)
 	}
 
 	for _, addon := range addons {
@@ -167,7 +170,6 @@ func TestAddonsComandosUnicos(t *testing.T) {
 		{"Prefix", Prefix{}},
 		{"Qr", Qr{}},
 		{"Reaction", Reaction{}},
-		{"Rupa", Rupa{}},
 		{"Rem", Rem{}},
 		{"Resume", Resume{}},
 		{"Rm", Rm{}},
@@ -190,6 +192,13 @@ func TestAddonsComandosUnicos(t *testing.T) {
 		{"Voz", Voz{}},
 		{"Wallpaper", Wallpaper{}},
 		{"Xst", Xst{}},
+	}
+
+	if a := rupaRegistryAddon(); a != nil {
+		addons = append(addons, struct {
+			nombre string
+			addon  core.Addon
+		}{"Rupa", a})
 	}
 
 	for _, item := range addons {
@@ -257,7 +266,6 @@ func TestRegistroGlobalCompleto(t *testing.T) {
 		{"Prefix", []string{"prefix", "setprefix"}},
 		{"Qr", []string{"qr"}},
 		{"Reaction", []string{"reaction"}},
-		{"Rupa", []string{"rupa"}},
 		{"Rem", []string{"rem", "recordar"}},
 		{"Resume", []string{"resu"}},
 		{"Rm", []string{"rm"}},
@@ -280,6 +288,12 @@ func TestRegistroGlobalCompleto(t *testing.T) {
 		{"Voz", []string{"voz", "tts"}},
 		{"Wallpaper", []string{"wallpaper", "wp"}},
 		{"Xst", []string{"xst", "xsa"}},
+	}
+	if rupaBuildEnabled {
+		registro = append(registro, struct {
+			nombre   string
+			comandos []string
+		}{"Rupa", []string{"rupa"}})
 	}
 	router := core.DefaultRouter()
 	RegisterAll(router)

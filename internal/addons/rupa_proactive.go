@@ -1,3 +1,5 @@
+//go:build rupa
+
 package addons
 
 import (

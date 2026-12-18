@@ -1,3 +1,5 @@
+//go:build rupa
+
 package addons
 
 import (
@@ -62,6 +64,10 @@ func rupaSetup(t *testing.T) (*sql.DB, func()) {
 	prevVacuumLast := rupaVacuumLast
 	rupaVacuumLast = time.Time{}
 	rupaVacuumMu.Unlock()
+	rupaStartupMu.Lock()
+	prevIgnoreBefore := rupaIgnoreBefore
+	rupaIgnoreBefore = time.Time{}
+	rupaStartupMu.Unlock()
 	rupaDBPath = func() string { return filepath.Join(dir, "rupa.db") }
 	rupaStickersDir = func() string { return filepath.Join(dir, "stickers") }
 	rupaClient, rupaStoreDB = nil, nil
@@ -83,6 +89,9 @@ func rupaSetup(t *testing.T) (*sql.DB, func()) {
 		rupaVacuumMu.Lock()
 		rupaVacuumLast = prevVacuumLast
 		rupaVacuumMu.Unlock()
+		rupaStartupMu.Lock()
+		rupaIgnoreBefore = prevIgnoreBefore
+		rupaStartupMu.Unlock()
 	}
 }
 
@@ -752,6 +761,7 @@ func TestRupaForzadoNoConvierteTool(t *testing.T) {
 func TestRupaEstadoLikeYExpiracion(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
+	_ = rupaSetSetting(db, "status", true)
 	prev := rupaLLM
 	rupaLLM = func(context.Context, string) (string, error) { return `{"like":true}`, nil }
 	defer func() { rupaLLM = prev }()
@@ -3687,5 +3697,188 @@ func TestRupaDMsActivadosSigueFuncionando(t *testing.T) {
 	}
 	if rupaIsCommandText("hola normal") {
 		t.Fatal("texto normal detectado como comando")
+	}
+}
+
+func TestRupaComandosOnOffCompletos(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	rupaQueueTestReset(t)
+	t.Setenv("OWNER_NUMBERS", "58412345678")
+
+	ownerChat, _ := types.ParseJID("1205@g.us")
+	sender, _ := types.ParseJID("58412345678@s.whatsapp.net")
+	handle := func(args ...string) *rupaCapture {
+		c := &rupaCapture{}
+		ctx := &core.Context{
+			Command: "rupa", Args: args, Prefix: ".",
+			Message: &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: ownerChat, Sender: sender}},
+				Message: &waE2E.Message{Conversation: proto.String(".rupa " + strings.Join(args, " "))}},
+			SendHook:  func(m *waE2E.Message) error { c.texts = append(c.texts, messageText(m)); return nil },
+			ReactHook: func(e string) error { c.reactions = append(c.reactions, e); return nil },
+		}
+		if err := (Rupa{}).Handle(ctx); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return c
+	}
+
+	// Grupo: on activa, off desactiva y cancela corrida/debounce pendientes.
+	handle("on")
+	if !rupaChatEnabled(db, ownerChat.String()) {
+		t.Fatal(".rupa on no activó el grupo")
+	}
+	runCtx, release := rupaRegisterRun(ownerChat.String())
+	defer release()
+	prevDeb := rupaConfigData.Tuning.DebounceSeconds
+	rupaConfigData.Tuning.DebounceSeconds = 5
+	t.Cleanup(func() { rupaConfigData.Tuning.DebounceSeconds = prevDeb })
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, ownerChat.String(), "rupa", "hola")
+	cont := *ctx
+	cont.Message = &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: ownerChat, Sender: sender}},
+		Message: &waE2E.Message{Conversation: proto.String("hola")}}
+	rupaEnqueue(&cont, "hola", false, "hola")
+	handle("off")
+	if rupaChatEnabled(db, ownerChat.String()) {
+		t.Fatal(".rupa off no desactivó el grupo")
+	}
+	if runCtx.Err() == nil {
+		t.Fatal(".rupa off no canceló la corrida en curso")
+	}
+	if got := len(rupaTestPending(t)); got != 0 {
+		t.Fatalf(".rupa off dejó %d debounces pendientes", got)
+	}
+
+	// Status: on/off y job encolado descartado tras off.
+	prevLLM := rupaLLM
+	llmCalls := 0
+	rupaLLM = func(context.Context, string) (string, error) { llmCalls++; return `{"like":false}`, nil }
+	t.Cleanup(func() { rupaLLM = prevLLM })
+	handle("on", "status")
+	if !rupaSetting(db, "status", true) {
+		t.Fatal(".rupa on status no activó el observer")
+	}
+	statusChat := types.StatusBroadcastJID
+	statusMsg := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: statusChat, Sender: sender}, ID: "ST-OFF-1"},
+		Message: &waE2E.Message{Conversation: proto.String("estado")}}
+	handle("off", "status")
+	if rupaSetting(db, "status", true) {
+		t.Fatal(".rupa off status no desactivó el observer")
+	}
+	rupaRunJob(&rupaJob{IsStatus: true, StatusDB: db, StatusMsg: statusMsg})
+	rupaObserveStatus(db, statusMsg)
+	var states int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_states`).Scan(&states)
+	if states != 0 || llmCalls != 0 {
+		t.Fatalf("status off siguió guardando/evaluando: states=%d llm=%d", states, llmCalls)
+	}
+	handle("on", "status")
+	rupaRunJob(&rupaJob{IsStatus: true, StatusDB: db, StatusMsg: statusMsg})
+	if states := func() int { var n int; _ = db.QueryRow(`SELECT COUNT(*) FROM rupa_states`).Scan(&n); return n }(); states != 1 {
+		t.Fatalf("status on no guardó el estado: %d", states)
+	}
+
+	// DMs: on/off idempotentes y coherentes.
+	handle("on", "dms")
+	if !rupaDMsEnabled(db) {
+		t.Fatal(".rupa on dms no activó DMs")
+	}
+	handle("off", "dms")
+	if rupaDMsEnabled(db) {
+		t.Fatal(".rupa off dms no desactivó DMs")
+	}
+
+	// Un tercero no puede tocar on/off de ningún ámbito.
+	for _, args := range [][]string{{"on", "status"}, {"off", "status"}, {"on", "dms"}, {"off", "dms"}} {
+		c := &rupaCapture{}
+		ctx := &core.Context{
+			Command: "rupa", Args: args, Prefix: ".",
+			Message: &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: ownerChat, Sender: types.NewJID("58999999999", types.DefaultUserServer)}},
+				Message: &waE2E.Message{Conversation: proto.String(".rupa " + strings.Join(args, " "))}},
+			SendHook:  func(m *waE2E.Message) error { c.texts = append(c.texts, messageText(m)); return nil },
+			ReactHook: func(e string) error { c.reactions = append(c.reactions, e); return nil },
+		}
+		_ = (Rupa{}).Handle(ctx)
+		if len(c.reactions) != 1 || c.reactions[0] != "⛔" {
+			t.Fatalf("%v: tercero debía recibir ⛔: %#v", args, c.reactions)
+		}
+	}
+}
+
+func TestRupaVentanaArranqueDescartaBacklog(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	rupaQueueTestReset(t)
+
+	base := time.Unix(1700000000, 0)
+	prevNow := rupaNow
+	rupaNow = func() time.Time { return base }
+	t.Cleanup(func() {
+		rupaNow = prevNow
+		rupaStartupMu.Lock()
+		rupaIgnoreBefore = time.Time{}
+		rupaStartupMu.Unlock()
+	})
+	prevDecide := rupaDecide
+	var decideMu sync.Mutex
+	decides := 0
+	getDecides := func() int { decideMu.Lock(); defer decideMu.Unlock(); return decides }
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		decideMu.Lock()
+		decides++
+		decideMu.Unlock()
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	t.Cleanup(func() { rupaDecide = prevDecide })
+
+	_ = rupaSetSetting(db, "dms", true)
+	dm := types.NewJID("584000000001", types.DefaultUserServer)
+	oldMsg := func(id string) *events.Message {
+		return &events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: dm, Sender: dm}, ID: id},
+			Message: &waE2E.Message{Conversation: proto.String("backlog")},
+		}
+	}
+
+	// Connected arma la ventana de 20 s: los mensajes en cola se descartan.
+	rupaObserve(&events.Connected{})
+	rupaObserve(oldMsg("OLD-1"))
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+	if getDecides() != 0 || rupaTestHistoryEntries(t, dm.String()) != 0 {
+		t.Fatalf("backlog procesado antes de 20 s: decides=%d hist=%d", getDecides(), rupaTestHistoryEntries(t, dm.String()))
+	}
+	base = base.Add(19 * time.Second)
+	rupaObserve(oldMsg("OLD-2"))
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó (2)")
+	}
+	if getDecides() != 0 || rupaTestHistoryEntries(t, dm.String()) != 0 {
+		t.Fatalf("backlog procesado a los 19 s: decides=%d", getDecides())
+	}
+
+	// Pasados los 20 s, los mensajes nuevos sí se atienden.
+	base = base.Add(2 * time.Second)
+	rupaObserve(oldMsg("NEW-1"))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && rupaTestHistoryEntries(t, dm.String()) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó (3)")
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if getDecides() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if getDecides() == 0 || rupaTestHistoryEntries(t, dm.String()) != 1 {
+		t.Fatalf("mensaje nuevo no procesado tras la ventana: decides=%d hist=%d", getDecides(), rupaTestHistoryEntries(t, dm.String()))
 	}
 }

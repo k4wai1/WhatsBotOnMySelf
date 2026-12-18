@@ -1,3 +1,5 @@
+//go:build rupa
+
 package addons
 
 // rupa_dedupe.go expone la fusión controlada de identidades LID/PN históricas.

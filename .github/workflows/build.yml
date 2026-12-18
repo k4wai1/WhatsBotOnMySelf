@@ -17,12 +17,17 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build static binary
+      - name: Build static binaries
         run: |
-          CGO_ENABLED=0 go build -ldflags="-s -w" -o whatsbot ./cmd/bot
-          ls -l whatsbot
-          sha256sum whatsbot
+          CGO_ENABLED=0 go build -ldflags="-s -w" -tags rupa -o whatsbot-rupa ./cmd/bot
+          CGO_ENABLED=0 go build -ldflags="-s -w" -o whatsbot-wsboms ./cmd/bot
+          ls -l whatsbot-rupa whatsbot-wsboms
+          sha256sum whatsbot-rupa whatsbot-wsboms
       - uses: actions/upload-artifact@v7
         with:
-          name: whatsbot-linux-amd64
-          path: whatsbot
+          name: whatsbot-rupa-linux-amd64
+          path: whatsbot-rupa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whatsbot-wsboms-linux-amd64
+          path: whatsbot-wsboms
