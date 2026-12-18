@@ -618,7 +618,7 @@ func TestRupaBucleHerramientas(t *testing.T) {
 	defer cleanup()
 	_ = rupaSetSetting(db, "dms", true)
 	jid := "584333333333@s.whatsapp.net"
-	rupaAddMemory(db, jid, "g", "le gusta el café con leche", 6, nil)
+	rupaAddMemory(db, jid, jid, "le gusta el café con leche", 6, nil)
 	now := time.Now().UnixMilli()
 	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
 		jid, "ESTADO_REAL_VIGENTE", now, now+int64(time.Hour/time.Millisecond))
@@ -1556,11 +1556,13 @@ func TestRupaMencionesContextoMultimedia(t *testing.T) {
 	imgMention := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
 		Mimetype: proto.String("image/jpeg"),
 		ContextInfo: &waE2E.ContextInfo{
-			Participant: proto.String("580000000002@lid"),
+			StanzaID:      proto.String("Q-IMG-MENTION"),
+			QuotedMessage: &waE2E.Message{Conversation: proto.String("citado")},
+			Participant:   proto.String("580000000002@lid"),
 		},
 	}}
 	if !rupaMessageMentionsBot(imgMention, "") {
-		t.Fatal("no detectó mención Participant en ImageMessage")
+		t.Fatal("no detectó mención Participant en ImageMessage con cita")
 	}
 	vidMention := &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
 		Mimetype: proto.String("video/mp4"),
@@ -1635,7 +1637,9 @@ func TestRupaMencionesContextoMultimedia(t *testing.T) {
 		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
 			Mimetype: proto.String("image/jpeg"),
 			ContextInfo: &waE2E.ContextInfo{
-				Participant: proto.String("580000000001@s.whatsapp.net"),
+				StanzaID:      proto.String("Q-IMG-MENTION"),
+				QuotedMessage: &waE2E.Message{Conversation: proto.String("citado")},
+				Participant:   proto.String("580000000001@s.whatsapp.net"),
 			},
 		}},
 	})
@@ -1828,5 +1832,596 @@ func TestRupaBuildLineCaptionsYVideoCitado(t *testing.T) {
 	}
 	if downloads != 1 {
 		t.Fatalf("video citado descargas=%d, espere 1", downloads)
+	}
+}
+
+func TestRupaMencionesParticipantRequiereCita(t *testing.T) {
+	prevClient := rupaClient
+	rupaClient = rupaTestClient(t, "580000000001", "580000000002")
+	t.Cleanup(func() { rupaClient = prevClient })
+
+	plain := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		Mimetype: proto.String("image/jpeg"),
+		ContextInfo: &waE2E.ContextInfo{
+			Participant: proto.String("580000000001@s.whatsapp.net"),
+		},
+	}}
+	if rupaMessageMentionsBot(plain, "") {
+		t.Fatal("Participant sin cita no debe disparar mención")
+	}
+	plain.ImageMessage.ContextInfo.StanzaID = proto.String("Q1")
+	if !rupaMessageMentionsBot(plain, "") {
+		t.Fatal("Participant con StanzaID debe disparar mención")
+	}
+	plain.ImageMessage.ContextInfo.StanzaID = nil
+	plain.ImageMessage.ContextInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String("citado")}
+	if !rupaMessageMentionsBot(plain, "") {
+		t.Fatal("Participant con QuotedMessage debe disparar mención")
+	}
+}
+
+func TestRupaIdentidadLIDPNYDevice(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	st := store.New(filepath.Join(t.TempDir(), "store.json"))
+	st.Upsert("12345@lid", map[string]any{"pn": "584000000001"})
+	chat := types.NewJID("1205", types.GroupServer)
+	makeCtx := func(sender, alt types.JID) *core.Context {
+		return &core.Context{Message: &events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender, SenderAlt: alt}},
+			Message: &waE2E.Message{Conversation: proto.String("hola")},
+		}}
+	}
+
+	lidSender := types.JID{User: "12345", Server: types.HiddenUserServer, Device: 2}
+	pnSender := types.JID{User: "584000000001", Server: types.DefaultUserServer, Device: 3}
+	jidLID, numLID := rupaRealJID(makeCtx(lidSender, types.JID{}), st)
+	jidPN, _ := rupaRealJID(makeCtx(pnSender, types.JID{}), st)
+	if jidLID != "584000000001@s.whatsapp.net" || numLID != "584000000001" {
+		t.Fatalf("LID con store pn resolvió mal: jid=%q num=%q", jidLID, numLID)
+	}
+	if jidPN != jidLID {
+		t.Fatalf("PN y LID no convergen: lid=%q pn=%q", jidLID, jidPN)
+	}
+	if strings.Contains(jidLID, ":") || strings.Contains(jidPN, ":") {
+		t.Fatalf("Device no normalizado: lid=%q pn=%q", jidLID, jidPN)
+	}
+	rupaBumpInteractions(db, jidLID, "Ana")
+	rupaBumpInteractions(db, jidPN, "Ana")
+	var users, interactions int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_users`).Scan(&users)
+	_ = db.QueryRow(`SELECT interactions FROM rupa_users WHERE jid=?`, jidPN).Scan(&interactions)
+	if users != 1 || interactions != 2 {
+		t.Fatalf("identidad duplicada: users=%d interactions=%d", users, interactions)
+	}
+
+	unresolved := types.JID{User: "999888", Server: types.HiddenUserServer, Device: 5}
+	jidUn, numUn := rupaRealJID(makeCtx(unresolved, types.JID{}), st)
+	if jidUn != "999888@lid" || numUn != "999888" {
+		t.Fatalf("LID sin PN no debe fabricar PN: jid=%q num=%q", jidUn, numUn)
+	}
+	if strings.Contains(jidUn, "s.whatsapp.net") {
+		t.Fatalf("LID sin PN fabricó PN: %q", jidUn)
+	}
+
+	altCtx := makeCtx(unresolved, types.JID{User: "584000000009", Server: types.DefaultUserServer, Device: 1})
+	jidAlt, numAlt := rupaRealJID(altCtx, st)
+	if jidAlt != "584000000009@s.whatsapp.net" || numAlt != "584000000009" {
+		t.Fatalf("SenderAlt PN no resuelto: jid=%q num=%q", jidAlt, numAlt)
+	}
+	jidDev, _ := rupaRealJID(makeCtx(types.JID{User: "584000000001", Server: types.DefaultUserServer, Device: 9}, types.JID{}), st)
+	if jidDev != jidPN {
+		t.Fatalf("Device PN no normalizado: %q vs %q", jidDev, jidPN)
+	}
+}
+
+func TestRupaDedupeIdentidadesLIDPNIdempotente(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	oldJID := "12345:7@lid"
+	newJID := "584000000001:2@s.whatsapp.net"
+	chatA := "1205@g.us"
+	now := time.Now().UnixMilli()
+
+	if _, err := db.Exec(`INSERT INTO rupa_users(jid,name,affinity,notes,opinion,interactions,updated) VALUES(?,?,?,?,?,?,?)`,
+		"12345@lid", "Viejo", -30, "nota", "opinión vieja", 4, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_users(jid,name,affinity,notes,opinion,interactions,updated) VALUES(?,?,?,?,?,?,?)`,
+		"584000000001@s.whatsapp.net", "", 10, "", "", 2, 200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,created) VALUES(?,?,?,?,?)`,
+		"12345@lid", chatA, "recuerdo antiguo LID", 5, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,?,?,?)`,
+		"12345@lid", "estado antiguo", 0, now, now+1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_chats(jid,enabled,perspective,updated) VALUES(?,0,?,?)`,
+		"12345@lid", "perspectiva vieja", 50); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_chats(jid,enabled,perspective,updated) VALUES(?,0,?,?)`,
+		"584000000001@s.whatsapp.net", "", 200); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := rupaMergeIdentityDuplicates(db, oldJID, newJID); err != nil {
+		t.Fatalf("merge 1: %v", err)
+	}
+	var name, opinion, notes string
+	var affinity, interactions int
+	var updated int64
+	if err := db.QueryRow(`SELECT name,opinion,notes,affinity,interactions,updated FROM rupa_users WHERE jid=?`,
+		"584000000001@s.whatsapp.net").Scan(&name, &opinion, &notes, &affinity, &interactions, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if name != "Viejo" || opinion != "opinión vieja" || notes != "nota" || affinity != -20 || interactions != 6 || updated != 200 {
+		t.Fatalf("fusión incorrecta: name=%q opinion=%q notes=%q aff=%d inter=%d upd=%d",
+			name, opinion, notes, affinity, interactions, updated)
+	}
+	var oldCount int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_users WHERE jid=?`, "12345@lid").Scan(&oldCount)
+	if oldCount != 0 {
+		t.Fatalf("fila antigua no eliminada: %d", oldCount)
+	}
+	var memUser, stateAuthor string
+	if err := db.QueryRow(`SELECT user_jid FROM rupa_memories WHERE fact=?`, "recuerdo antiguo LID").Scan(&memUser); err != nil {
+		t.Fatal(err)
+	}
+	if memUser != "584000000001@s.whatsapp.net" {
+		t.Fatalf("memoria no migrada: %q", memUser)
+	}
+	if err := db.QueryRow(`SELECT author FROM rupa_states WHERE summary=?`, "estado antiguo").Scan(&stateAuthor); err != nil {
+		t.Fatal(err)
+	}
+	if stateAuthor != "584000000001@s.whatsapp.net" {
+		t.Fatalf("estado no migrado: %q", stateAuthor)
+	}
+	var oldChat int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_chats WHERE jid=?`, "12345@lid").Scan(&oldChat)
+	if oldChat != 0 {
+		t.Fatalf("chat antiguo no eliminado: %d", oldChat)
+	}
+	if got := rupaPerspective(db, "584000000001@s.whatsapp.net"); got != "perspectiva vieja" {
+		t.Fatalf("perspectiva no fusionada: %q", got)
+	}
+
+	// Idempotencia: segunda ejecución no cambia nada.
+	if err := rupaMergeIdentityDuplicates(db, oldJID, newJID); err != nil {
+		t.Fatalf("merge idempotente: %v", err)
+	}
+	var usersAfter int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_users`).Scan(&usersAfter)
+	if usersAfter != 1 {
+		t.Fatalf("usuarios tras merge idempotente=%d", usersAfter)
+	}
+	var affinityAfter, interactionsAfter int
+	_ = db.QueryRow(`SELECT affinity,interactions FROM rupa_users WHERE jid=?`, "584000000001@s.whatsapp.net").
+		Scan(&affinityAfter, &interactionsAfter)
+	if affinityAfter != affinity || interactionsAfter != interactions {
+		t.Fatalf("merge idempotente alteró contadores: aff=%d inter=%d", affinityAfter, interactionsAfter)
+	}
+
+	// Caso de solo fila antigua: se crea/mueve al canónico.
+	if _, err := db.Exec(`INSERT INTO rupa_users(jid,name,affinity,interactions,updated) VALUES(?,?,?,?,?)`,
+		"555@lid", "SoloViejo", 7, 1, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,created) VALUES(?,?,?,?,?)`,
+		"555@lid", chatA, "memoria solo vieja", 5, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rupaMergeIdentityDuplicates(db, "555@lid", "584000000002@s.whatsapp.net"); err != nil {
+		t.Fatalf("merge old-only: %v", err)
+	}
+	var movedName string
+	if err := db.QueryRow(`SELECT name FROM rupa_users WHERE jid=?`, "584000000002@s.whatsapp.net").Scan(&movedName); err != nil {
+		t.Fatalf("canónico no creado: %v", err)
+	}
+	if movedName != "SoloViejo" {
+		t.Fatalf("movedName=%q", movedName)
+	}
+	_ = db.QueryRow(`SELECT user_jid FROM rupa_memories WHERE fact=?`, "memoria solo vieja").Scan(&memUser)
+	if memUser != "584000000002@s.whatsapp.net" {
+		t.Fatalf("memoria old-only no migrada: %q", memUser)
+	}
+}
+
+func TestRupaS2ValidacionYDescarte(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	t.Setenv("LLM_BASE_URL", "http://127.0.0.1")
+	t.Setenv("LLM_API_KEY", "test-key")
+	jid := "584000000001@s.whatsapp.net"
+	otherUser := "584000000002@s.whatsapp.net"
+	invented := "999999999999@s.whatsapp.net"
+	chat := "1205@g.us"
+	otherChat := "1206@g.us"
+
+	rupaAddMemory(db, jid, chat, "recuerdo válido", 5, nil)
+	var validID int64
+	if err := db.QueryRow(`SELECT id FROM rupa_memories WHERE fact=?`, "recuerdo válido").Scan(&validID); err != nil {
+		t.Fatal(err)
+	}
+	rupaAddMemory(db, otherUser, chat, "recuerdo ajeno", 5, nil)
+	var otherUserID int64
+	_ = db.QueryRow(`SELECT id FROM rupa_memories WHERE fact=?`, "recuerdo ajeno").Scan(&otherUserID)
+	rupaAddMemory(db, jid, otherChat, "recuerdo otro chat", 5, nil)
+	var otherChatID int64
+	_ = db.QueryRow(`SELECT id FROM rupa_memories WHERE fact=?`, "recuerdo otro chat").Scan(&otherChatID)
+
+	longFact := strings.Repeat("a", rupaS2MaxFactRunes+1)
+	longName := strings.Repeat("n", rupaS2MaxNameRunes+1)
+	longPerspective := strings.Repeat("p", rupaS2MaxPerspectiveRunes+1)
+	rawResp, _ := json.Marshal(map[string]any{
+		"facts": []map[string]any{
+			{"jid": jid, "fact": "hecho válido S2", "importance": 5},
+			{"jid": invented, "fact": "hecho inventado", "importance": 5},
+			{"jid": jid, "fact": "", "importance": 5},
+			{"jid": jid, "fact": longFact, "importance": 5},
+			{"jid": jid, "fact": "importancia fuera", "importance": 11},
+		},
+		"affinity": []map[string]any{
+			{"jid": jid, "delta": 5, "name": "Ana", "opinion": "opinión válida"},
+			{"jid": invented, "delta": 5, "name": "X", "opinion": "Y"},
+			{"jid": jid, "delta": 200, "name": "Ana", "opinion": "rango"},
+			{"jid": jid, "delta": 5, "name": longName, "opinion": "largo"},
+			{"jid": jid, "delta": 5, "name": "", "opinion": "vacío"},
+			{"jid": jid, "delta": 5, "name": "Ana", "opinion": ""},
+		},
+		"perspective": longPerspective,
+		"invalidate":  []int64{validID, otherUserID, otherChatID, 999999},
+	})
+	// Aseguramos que la perspectiva válida se pruebe aparte del caso excedido.
+	rawValidPersp, _ := json.Marshal(map[string]any{
+		"facts":       []map[string]any{},
+		"affinity":    []map[string]any{},
+		"perspective": "perspectiva válida",
+		"invalidate":  []int64{},
+	})
+
+	prevLLM := rupaSystem2LLM
+	t.Cleanup(func() { rupaSystem2LLM = prevLLM })
+	rupaSystem2LLM = func(context.Context, string) (string, error) { return string(rawResp), nil }
+	rupaRunSystem2(db, chat, jid, []string{"[12:00] Ana (@" + jid + "): hola"})
+
+	var count int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=?`, "hecho válido S2").Scan(&count)
+	if count != 1 {
+		t.Fatalf("hecho válido count=%d", count)
+	}
+	for _, fact := range []string{"hecho inventado", longFact, "importancia fuera"} {
+		_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=?`, fact).Scan(&count)
+		if count != 0 {
+			t.Fatalf("hecho inválido guardado: %q count=%d", fact[:minInt(len(fact), 20)], count)
+		}
+	}
+	name, opinion, affinity, interactions := rupaUser(db, jid)
+	if name != "Ana" || opinion != "opinión válida" || affinity != 5 || interactions != 0 {
+		t.Fatalf("perfil S2: name=%q opinion=%q aff=%d inter=%d", name, opinion, affinity, interactions)
+	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_users WHERE jid=?`, invented).Scan(&count)
+	if count != 0 {
+		t.Fatalf("JID inventado creó usuario: %d", count)
+	}
+	var invalidAt sql.NullInt64
+	_ = db.QueryRow(`SELECT invalid_at FROM rupa_memories WHERE id=?`, validID).Scan(&invalidAt)
+	if !invalidAt.Valid {
+		t.Fatal("memoria propia válida no invalidada")
+	}
+	for _, id := range []int64{otherUserID, otherChatID} {
+		var inv sql.NullInt64
+		_ = db.QueryRow(`SELECT invalid_at FROM rupa_memories WHERE id=?`, id).Scan(&inv)
+		if inv.Valid {
+			t.Fatalf("memoria ajena/otro chat invalidada id=%d", id)
+		}
+	}
+	if rupaPerspective(db, chat) != "" {
+		t.Fatalf("perspectiva excedida debió descartarse: %q", rupaPerspective(db, chat))
+	}
+
+	// Perspectiva válida aplicada.
+	rupaSystem2LLM = func(context.Context, string) (string, error) { return string(rawValidPersp), nil }
+	rupaRunSystem2(db, chat, jid, []string{"[12:00] Ana (@" + jid + "): hola"})
+	if got := rupaPerspective(db, chat); got != "perspectiva válida" {
+		t.Fatalf("perspectiva válida no guardada: %q", got)
+	}
+
+	// JSON roto: descarta sin corromper ni crear filas.
+	var before int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories`).Scan(&before)
+	rupaSystem2LLM = func(context.Context, string) (string, error) { return `{"facts":[`, nil }
+	rupaRunSystem2(db, chat, jid, []string{"[12:00] Ana (@" + jid + "): hola"})
+	var after int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories`).Scan(&after)
+	if after != before {
+		t.Fatalf("JSON roto alteró memorias: antes=%d después=%d", before, after)
+	}
+}
+
+func TestRupaAislamientoChatJID(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	jid := "584000000001@s.whatsapp.net"
+	chatA := "1205@g.us"
+	chatB := "1206@g.us"
+	rupaAddMemory(db, jid, chatA, "secreto del chat A banco", 7, nil)
+	rupaAddMemory(db, jid, chatB, "secreto del chat B banco", 7, nil)
+	rupaAddMemory(db, jid, "", "no debe guardarse", 7, nil)
+	_, _ = db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,created) VALUES(?,?,?,?,?)`,
+		jid, "", "legacy global banco", 7, time.Now().UnixMilli())
+
+	var count int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=?`, "no debe guardarse").Scan(&count)
+	if count != 0 {
+		t.Fatalf("escritura con chat_jid vacío contaminó DB: %d", count)
+	}
+	gotA := rupaSearchMemoriesForChat(db, "banco", jid, chatA, 10)
+	if len(gotA) != 1 || !strings.Contains(gotA[0], "chat A") {
+		t.Fatalf("chat A ve memorias ajenas: %#v", gotA)
+	}
+	gotB := rupaSearchMemoriesForChat(db, "banco", jid, chatB, 10)
+	if len(gotB) != 1 || !strings.Contains(gotB[0], "chat B") {
+		t.Fatalf("chat B ve memorias ajenas: %#v", gotB)
+	}
+	gotLegacy := rupaSearchMemories(db, "banco", jid, 10)
+	for _, fact := range gotLegacy {
+		if strings.Contains(fact, "legacy global") {
+			t.Fatalf("consulta devolvió fila con chat_jid vacío: %#v", gotLegacy)
+		}
+	}
+	activeA := rupaActiveMemories(db, jid, chatA, 10)
+	if !strings.Contains(activeA, "secreto del chat A") || strings.Contains(activeA, "secreto del chat B") || strings.Contains(activeA, "legacy global") {
+		t.Fatalf("memorias activas S2 mezclan chat: %q", activeA)
+	}
+	rupaSetPerspective(db, "", "perspectiva vacía")
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_chats WHERE jid=''`).Scan(&count)
+	if count != 0 {
+		t.Fatalf("perspectiva con chat vacío se escribió")
+	}
+}
+
+func TestRupaInteraccionUnicaObservacionS1S2(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaResetObserveForTest(t)
+	t.Setenv("LLM_BASE_URL", "http://127.0.0.1")
+	t.Setenv("LLM_API_KEY", "test-key")
+	prevDecide, prevS2 := rupaDecide, rupaSystem2LLM
+	t.Cleanup(func() {
+		rupaDecide = prevDecide
+		rupaSystem2LLM = prevS2
+	})
+	rupaConfigData.Tuning.DebounceSeconds = 0.01
+	_ = rupaSetSetting(db, "dms", true)
+
+	decideCh := make(chan struct{}, 8)
+	s2Ch := make(chan struct{}, 8)
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		decideCh <- struct{}{}
+		return rupaDecision{Action: "reply", Text: "respuesta"}, nil
+	}
+	jd := "584000000001@s.whatsapp.net"
+	rupaSystem2LLM = func(context.Context, string) (string, error) {
+		s2Ch <- struct{}{}
+		return fmt.Sprintf(`{"facts":[{"jid":%q,"fact":"hecho unico","importance":4}],"affinity":[{"jid":%q,"delta":3,"name":"Ana","opinion":"ok"},{"jid":%q,"delta":1,"name":"Ana","opinion":"ok"}],"perspective":"persp unica"}`, jd, jd, jd), nil
+	}
+	waitCh := func(ch <-chan struct{}, nombre string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timeout esperando %s", nombre)
+		}
+	}
+	chat := types.NewJID("584000000001", types.DefaultUserServer)
+	sender := types.NewJID("584000000001", types.DefaultUserServer)
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: "INT-1"},
+		Message: &waE2E.Message{Conversation: proto.String("hola")},
+	}
+	rupaObserve(msg)
+	waitCh(decideCh, "S1")
+	waitCh(s2Ch, "S2")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		name, opinion, affinity, interactions := rupaUser(db, jd)
+		var facts int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=?`, "hecho unico").Scan(&facts)
+		var persp string
+		_ = db.QueryRow(`SELECT COALESCE(perspective,'') FROM rupa_chats WHERE jid=?`, chat.String()).Scan(&persp)
+		if name == "Ana" && opinion == "ok" && affinity == 4 && interactions == 1 && facts == 1 && persp == "persp unica" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("S2 no completó: name=%q opinion=%q aff=%d inter=%d facts=%d persp=%q",
+				name, opinion, affinity, interactions, facts, persp)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Mismo mensaje/StanzaID repetido: 0 evaluaciones e incrementos adicionales.
+	rupaObserve(msg)
+	select {
+	case <-decideCh:
+		t.Fatal("mensaje repetido volvió a llamar a S1")
+	case <-time.After(100 * time.Millisecond):
+	}
+	select {
+	case <-s2Ch:
+		t.Fatal("mensaje repetido volvió a llamar a S2")
+	default:
+	}
+	_, _, _, interactions := rupaUser(db, jd)
+	if interactions != 1 {
+		t.Fatalf("mensaje repetido incrementó interacciones: %d", interactions)
+	}
+
+	// Ignorado: 0 incrementos y sin S2.
+	rupaDecide = func(context.Context, string) (rupaDecision, error) {
+		decideCh <- struct{}{}
+		return rupaDecision{Action: "ignore"}, nil
+	}
+	jid2 := "584000000002@s.whatsapp.net"
+	msg2 := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: types.NewJID("584000000002", types.DefaultUserServer), Sender: types.NewJID("584000000002", types.DefaultUserServer)}, ID: "INT-2"},
+		Message: &waE2E.Message{Conversation: proto.String("hola ignorado")},
+	}
+	rupaObserve(msg2)
+	waitCh(decideCh, "S1 ignorado")
+	select {
+	case <-s2Ch:
+		t.Fatal("respuesta ignorada llamó a S2")
+	case <-time.After(100 * time.Millisecond):
+	}
+	_, _, _, inter2 := rupaUser(db, jid2)
+	if inter2 != 0 {
+		t.Fatalf("mensaje ignorado incrementó interacciones: %d", inter2)
+	}
+}
+
+func TestRupaPodaBajoUmbralPreservaProtegida(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	prevStart, prevStop, prevHard := rupaPruneStart.Load(), rupaPruneStop.Load(), rupaHardCap.Load()
+	t.Cleanup(func() {
+		rupaPruneStart.Store(prevStart)
+		rupaPruneStop.Store(prevStop)
+		rupaHardCap.Store(prevHard)
+	})
+	const limit = 220 * 1024
+	const target = 120 * 1024
+	rupaPruneStart.Store(limit)
+	rupaPruneStop.Store(target)
+	rupaHardCap.Store(300 * 1024)
+
+	jid := "584000000001@s.whatsapp.net"
+	chat := "1205@g.us"
+	now := time.Now().UnixMilli()
+	rupaTouchUser(db, jid, "Ana", 10)
+	rupaSetPerspective(db, chat, "perspectiva protegida")
+	blob := make([]byte, 8*1024)
+	if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,embedding,created) VALUES(?,?,?,?,?,?)`,
+		jid, chat, "MEMORIA PROTEGIDA", 9, make([]byte, 1024), now); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 80; i++ {
+		if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,embedding,created) VALUES(?,?,?,?,?,?)`,
+			jid, chat, fmt.Sprintf("memoria baja %d banco", i), 2, blob, now-int64(i)*1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,?,?,?)`,
+		jid, strings.Repeat("x", 4096), 0, now-100000, now-1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rupa_memories(user_jid,chat_jid,fact,importance,embedding,invalid_at,created) VALUES(?,?,?,?,?,?,?)`,
+		jid, chat, "MEMORIA INVALIDA", 5, blob, now, now); err != nil {
+		t.Fatal(err)
+	}
+	_, _, before := rupaUsage(db)
+	if before <= limit {
+		t.Fatalf("DB de prueba no superó el umbral: %d <= %d", before, limit)
+	}
+	total, err := rupaMaintainStorage(db, false)
+	if err != nil {
+		t.Fatalf("rupaMaintainStorage: %v", err)
+	}
+	if total > limit {
+		t.Fatalf("poda no redujo bajo límite: total=%d limit=%d", total, limit)
+	}
+	var count int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=?`, "MEMORIA PROTEGIDA").Scan(&count)
+	if count != 1 {
+		t.Fatalf("memoria protegida borrada: %d", count)
+	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=?`, "MEMORIA INVALIDA").Scan(&count)
+	if count != 0 {
+		t.Fatalf("memoria inválida no limpiada: %d", count)
+	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_states WHERE summary=?`, strings.Repeat("x", 4096)).Scan(&count)
+	if count != 0 {
+		t.Fatalf("estado expirado no limpiado: %d", count)
+	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE importance=2`).Scan(&count)
+	if count >= 80 {
+		t.Fatalf("no se borraron memorias de baja importancia: %d", count)
+	}
+	name, _, affinity, interactions := rupaUser(db, jid)
+	if name != "Ana" || affinity != 10 || interactions != 1 {
+		t.Fatalf("perfil dañado: name=%q aff=%d inter=%d", name, affinity, interactions)
+	}
+	if got := rupaPerspective(db, chat); got != "perspectiva protegida" {
+		t.Fatalf("perspectiva dañada: %q", got)
+	}
+
+	total2, err := rupaMaintainStorage(db, false)
+	if err != nil || total2 > limit {
+		t.Fatalf("podas idempotente falló: total=%d err=%v", total2, err)
+	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories WHERE fact=?`, "MEMORIA PROTEGIDA").Scan(&count)
+	if count != 1 {
+		t.Fatalf("segunda poda borró protegida: %d", count)
+	}
+}
+
+func TestRupaSweepMapasMemoria(t *testing.T) {
+	rupaHistoryMu.Lock()
+	prevHist := rupaHistory
+	rupaHistory = map[string][]rupaHistoryEntry{}
+	rupaHistoryMu.Unlock()
+	t.Cleanup(func() {
+		rupaHistoryMu.Lock()
+		rupaHistory = prevHist
+		rupaHistoryMu.Unlock()
+	})
+	now := time.Now()
+	for i := 0; i < rupaHistMaxChats+10; i++ {
+		rupaCacheHistory(fmt.Sprintf("%d@g.us", i), rupaHistoryEntry{
+			StanzaID: "s", Content: "hola", At: now.Add(time.Duration(i) * time.Millisecond),
+		})
+	}
+	rupaHistoryMu.Lock()
+	n := len(rupaHistory)
+	rupaHistoryMu.Unlock()
+	if n > rupaHistMaxChats {
+		t.Fatalf("historial sin cota: %d > %d", n, rupaHistMaxChats)
+	}
+	rupaSweepHistory(now.Add(rupaHistMaxAge + time.Hour))
+	rupaHistoryMu.Lock()
+	n = len(rupaHistory)
+	rupaHistoryMu.Unlock()
+	if n != 0 {
+		t.Fatalf("sweep de historial antiguo dejó %d chats", n)
+	}
+
+	rupaProactiveMu.Lock()
+	prevLast := rupaProactiveLast
+	rupaProactiveLast = map[string]time.Time{}
+	rupaProactiveMu.Unlock()
+	t.Cleanup(func() {
+		rupaProactiveMu.Lock()
+		rupaProactiveLast = prevLast
+		rupaProactiveMu.Unlock()
+	})
+	for i := 0; i < rupaProactiveMaxChats+10; i++ {
+		rupaProactiveMark(fmt.Sprintf("chat%d", i), now.Add(time.Duration(i)*time.Second))
+	}
+	rupaProactiveMu.Lock()
+	n = len(rupaProactiveLast)
+	rupaProactiveMu.Unlock()
+	if n > rupaProactiveMaxChats {
+		t.Fatalf("cooldowns sin cota: %d > %d", n, rupaProactiveMaxChats)
+	}
+	rupaProactiveSweep(now.Add(time.Duration(rupaProactiveMaxChats+20)*time.Second + rupaProactiveRetention + time.Hour))
+	rupaProactiveMu.Lock()
+	n = len(rupaProactiveLast)
+	rupaProactiveMu.Unlock()
+	if n != 0 {
+		t.Fatalf("sweep de cooldowns antiguos dejó %d", n)
 	}
 }

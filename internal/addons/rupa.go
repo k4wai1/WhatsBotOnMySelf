@@ -72,9 +72,11 @@ func rupaInit(client *whatsmeow.Client, st *store.Store) error {
 				defer func() { _ = recover() }()
 				db := rupaCurrentDB()
 				if db != nil {
-					if _, err := rupaPrune(db, false); err != nil {
+					if _, err := rupaMaintainStorage(db, false); err != nil {
 						slogRupa("poda periódica", err)
 					}
+					rupaSweepHistory(time.Now())
+					rupaProactiveSweep(time.Now())
 					rupaProactiveTick(db)
 				}
 			}()
@@ -141,7 +143,7 @@ func (Rupa) Handle(ctx *core.Context) error {
 			}
 			_ = rupaSetSetting(db, "dms", enabled)
 			if !enabled {
-				rupaCancelChat(ctx.ChatJID().String())
+				rupaCancelChat(rupaNormalizeChatJIDString(ctx.ChatJID().String()))
 			}
 			return ctx.SendText("✅ DMs de Rupa " + rupaOnOff(enabled) + ".")
 		case "status":
@@ -150,16 +152,16 @@ func (Rupa) Handle(ctx *core.Context) error {
 			}
 			_ = rupaSetSetting(db, "status", enabled)
 			if !enabled {
-				rupaCancelChat(ctx.ChatJID().String())
+				rupaCancelChat(rupaNormalizeChatJIDString(ctx.ChatJID().String()))
 			}
 			return ctx.SendText("✅ Observer de estados " + rupaOnOff(enabled) + ".")
 		default:
 			if !isGroup || !(rupaIsOwner(ctx) || wagoSenderIsAdminOrOwner(ctx, rupaGroupInfo(ctx))) {
 				return ctx.React("⛔")
 			}
-			_ = rupaSetChat(db, ctx.ChatJID().String(), enabled)
+			_ = rupaSetChat(db, rupaNormalizeChatJIDString(ctx.ChatJID().String()), enabled)
 			if !enabled {
-				rupaCancelChat(ctx.ChatJID().String())
+				rupaCancelChat(rupaNormalizeChatJIDString(ctx.ChatJID().String()))
 			}
 			return ctx.SendText("✅ Rupa " + rupaOnOff(enabled) + " en este grupo.")
 		}
@@ -169,7 +171,7 @@ func (Rupa) Handle(ctx *core.Context) error {
 		if !rupaIsOwner(ctx) {
 			return ctx.React("⛔")
 		}
-		total, err := rupaPrune(db, sub == "prune")
+		total, err := rupaMaintainStorage(db, sub == "prune")
 		if err != nil {
 			return ctx.SendText("❌ " + err.Error())
 		}
@@ -237,13 +239,18 @@ func rupaCurrentStore() *store.Store {
 }
 
 func rupaEnqueue(ctx *core.Context, line string, forced bool, rawText string) {
-	chat := ctx.ChatJID().String()
-	sender := ctx.SenderJID().String()
-	key := chat + "|" + sender
+	chatJID := ctx.ChatJID().ToNonAD()
+	chat := rupaNormalizeChatJIDString(chatJID.String())
+	senderJID := ctx.SenderJID().ToNonAD()
+	senderKey := rupaNormalizeChatJIDString(senderJID.String())
+	if canonical, _ := rupaRealJID(ctx, rupaCurrentStore()); canonical != "" {
+		senderKey = canonical
+	}
+	key := chat + "|" + senderKey
 	rupaMu.Lock()
 	p := rupaPendingM[key]
 	if p == nil {
-		p = &rupaPending{Chat: ctx.ChatJID(), Sender: ctx.SenderJID()}
+		p = &rupaPending{Chat: chatJID, Sender: senderJID}
 		rupaPendingM[key] = p
 	}
 	p.Forced = p.Forced || forced
@@ -331,9 +338,10 @@ func rupaObserve(evt any) {
 	if !isGroup && !rupaIsDMChat(msg.Info.Chat) {
 		return
 	}
+	chatKey := rupaNormalizeChatJIDString(msg.Info.Chat.String())
 	enabled := false
 	if isGroup {
-		enabled = rupaChatEnabled(db, msg.Info.Chat.String())
+		enabled = rupaChatEnabled(db, chatKey)
 	} else {
 		enabled = rupaSetting(db, "dms", false)
 	}
@@ -348,6 +356,11 @@ func rupaObserve(evt any) {
 	mentioned := rupaMessageMentionsBot(plain, text)
 	if !enabled && !mentioned {
 		return
+	}
+	if msg.Info.ID != "" {
+		if _, ok := rupaFindStanza(chatKey, msg.Info.ID); ok {
+			return
+		}
 	}
 
 	ctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
@@ -492,18 +505,21 @@ func rupaMessageMentionsBot(plain *waE2E.Message, text string) bool {
 	if ci == nil {
 		return false
 	}
-	if q := rupaUnwrapMessage(ci.GetQuotedMessage()); q != nil {
-		qText := core.ExtractText(q)
-		for _, user := range botUsers {
-			if strings.Contains(qText, "@"+user) {
-				return true
+	isQuote := ci.GetStanzaID() != "" || ci.GetQuotedMessage() != nil
+	if isQuote {
+		if q := rupaUnwrapMessage(ci.GetQuotedMessage()); q != nil {
+			qText := core.ExtractText(q)
+			for _, user := range botUsers {
+				if strings.Contains(qText, "@"+user) {
+					return true
+				}
 			}
 		}
-	}
-	if participant := ci.GetParticipant(); participant != "" {
-		for _, user := range botUsers {
-			if rupaJIDMatchesUser(participant, user) {
-				return true
+		if participant := ci.GetParticipant(); participant != "" {
+			for _, user := range botUsers {
+				if rupaJIDMatchesUser(participant, user) {
+					return true
+				}
 			}
 		}
 	}
@@ -577,6 +593,9 @@ func rupaParticipantJIDs(lines []string) []string {
 	for _, line := range lines {
 		for _, m := range rupaJIDPattern.FindAllStringSubmatch(line, -1) {
 			j := strings.TrimSpace(m[1])
+			if norm, ok := rupaNormalizeUserJIDString(j); ok {
+				j = norm
+			}
 			if j == "" {
 				continue
 			}
@@ -593,7 +612,7 @@ func rupaParticipantJIDs(lines []string) []string {
 func rupaToolObservation(db *sql.DB, jid string, p *rupaPending, decision rupaDecision) string {
 	switch decision.ToolName {
 	case "buscar_historial":
-		found := rupaSearchMemories(db, decision.ToolQuery, jid, 5)
+		found := rupaSearchMemoriesForChat(db, decision.ToolQuery, jid, p.Chat.String(), 5)
 		if len(found) == 0 {
 			return "(sin recuerdos coincidentes)"
 		}
@@ -673,13 +692,14 @@ func rupaRespond(ctx *core.Context, p *rupaPending) {
 
 	jid, _ := rupaRealJID(ctx, rupaCurrentStore())
 	name, opinion, affinity, interactions := rupaUser(db, jid)
-	memories := rupaSearchMemories(db, strings.Join(p.Lines, " "), jid, 5)
+	chatKey := rupaNormalizeChatJIDString(p.Chat.String())
+	memories := rupaSearchMemoriesForChat(db, strings.Join(p.Lines, " "), jid, chatKey, 5)
 	states := rupaActiveStates(db, rupaParticipantJIDs(p.Lines))
 	stickers := rupaStickerCatalog(db)
-	perspective := rupaPerspective(db, p.Chat.String())
+	perspective := rupaPerspective(db, chatKey)
 	owner := rupaOwnerPrompt()
 	prompt := rupaBuildSystem1Prompt(rupaSystem1PromptData{
-		Chat:         p.Chat.String(),
+		Chat:         chatKey,
 		Perspective:  perspective,
 		JID:          jid,
 		Name:         name,
@@ -729,6 +749,7 @@ func rupaGroupInfo(ctx *core.Context) *types.GroupInfo {
 }
 
 func rupaCancelChat(chat string) {
+	chat = rupaNormalizeChatJIDString(chat)
 	rupaMu.Lock()
 	cancel := rupaRuns[chat]
 	delete(rupaRuns, chat)

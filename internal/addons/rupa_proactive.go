@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,11 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 
 	"whatsbot-go/internal/core"
+)
+
+const (
+	rupaProactiveMaxChats  = 500
+	rupaProactiveRetention = 30 * 24 * time.Hour
 )
 
 type rupaProactiveSignal struct {
@@ -85,10 +91,18 @@ func rupaProactiveCollectDefault(db *sql.DB, since time.Time) []rupaProactiveSig
 				jid = e.Author
 			}
 		}
+		if jid != "" {
+			if canonical := rupaCanonicalUserJIDString(nil, rupaCurrentStore(), jid); canonical != "" {
+				jid = canonical
+			} else if norm, ok := rupaNormalizeUserJIDString(jid); ok {
+				jid = norm
+			}
+		}
 		out = append(out, rupaProactiveSignal{Chat: chat, JID: jid, Lines: lines, Kind: "actividad"})
 	}
 
 	minAffinity := rupaGetConfig().ProactiveMinAffinity
+	store := rupaCurrentStore()
 	rows, err := db.Query(`SELECT author,summary,created FROM rupa_states
 		WHERE expires > ? AND created >= ? ORDER BY created DESC LIMIT 50`,
 		time.Now().UnixMilli(), since.UnixMilli())
@@ -99,21 +113,29 @@ func rupaProactiveCollectDefault(db *sql.DB, since time.Time) []rupaProactiveSig
 			if rows.Scan(&author, &summary, &created) != nil || strings.TrimSpace(summary) == "" {
 				continue
 			}
-			_, _, affinity, _ := rupaUser(db, author)
+			authorNorm, ok := rupaNormalizeUserJIDString(author)
+			if !ok {
+				continue
+			}
+			canonical := rupaCanonicalUserJIDString(nil, store, authorNorm)
+			if canonical == "" {
+				continue
+			}
+			chat, err := types.ParseJID(canonical)
+			if err != nil || chat.User == "" || !rupaIsDMChat(chat.ToNonAD()) {
+				continue
+			}
+			chat = chat.ToNonAD()
+			_, _, affinity, _ := rupaUser(db, canonical)
 			if affinity < minAffinity {
 				continue
 			}
-			parsed, err := types.ParseJID(author)
-			if err != nil || parsed.User == "" {
-				continue
-			}
-			chat := types.JID{User: parsed.User, Server: types.DefaultUserServer}
 			if !rupaProactiveChatEnabled(db, chat) {
 				continue
 			}
 			out = append(out, rupaProactiveSignal{
-				Chat: chat, JID: author,
-				Lines: []string{fmt.Sprintf("[%s] %s: [estado] %s", rupaStamp(time.UnixMilli(created)), author, summary)},
+				Chat: chat, JID: canonical,
+				Lines: []string{fmt.Sprintf("[%s] %s: [estado] %s", rupaStamp(time.UnixMilli(created)), canonical, summary)},
 				Kind:  "estado",
 			})
 		}
@@ -136,6 +158,7 @@ func rupaProactiveTickAt(db *sql.DB, now time.Time) {
 		return
 	}
 
+	rupaProactiveSweep(now)
 	since := now.Add(-cooldown)
 	seen := map[string]struct{}{}
 	for _, sig := range rupaProactiveCollect(db, since) {
@@ -152,6 +175,46 @@ func rupaProactiveTickAt(db *sql.DB, now time.Time) {
 	}
 }
 
+func rupaProactiveSweepLocked(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for chat, last := range rupaProactiveLast {
+		if !last.IsZero() && now.Sub(last) > rupaProactiveRetention {
+			delete(rupaProactiveLast, chat)
+		}
+	}
+	if len(rupaProactiveLast) <= rupaProactiveMaxChats {
+		return
+	}
+	type chatTime struct {
+		chat string
+		last time.Time
+	}
+	list := make([]chatTime, 0, len(rupaProactiveLast))
+	for chat, last := range rupaProactiveLast {
+		list = append(list, chatTime{chat: chat, last: last})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].last.Equal(list[j].last) {
+			return list[i].last.Before(list[j].last)
+		}
+		return list[i].chat < list[j].chat
+	})
+	for _, item := range list {
+		if len(rupaProactiveLast) <= rupaProactiveMaxChats {
+			break
+		}
+		delete(rupaProactiveLast, item.chat)
+	}
+}
+
+func rupaProactiveSweep(now time.Time) {
+	rupaProactiveMu.Lock()
+	rupaProactiveSweepLocked(now)
+	rupaProactiveMu.Unlock()
+}
+
 func rupaProactiveCooldownOK(chat string, now time.Time, cooldown time.Duration) bool {
 	rupaProactiveMu.Lock()
 	last := rupaProactiveLast[chat]
@@ -162,6 +225,7 @@ func rupaProactiveCooldownOK(chat string, now time.Time, cooldown time.Duration)
 func rupaProactiveMark(chat string, now time.Time) {
 	rupaProactiveMu.Lock()
 	rupaProactiveLast[chat] = now
+	rupaProactiveSweepLocked(now)
 	rupaProactiveMu.Unlock()
 }
 
@@ -169,7 +233,7 @@ func rupaProactivePrompt(db *sql.DB, sig rupaProactiveSignal, jid, name, opinion
 	if strings.TrimSpace(name) == "" {
 		name = jid
 	}
-	memories := rupaSearchMemories(db, strings.Join(sig.Lines, " "), jid, 5)
+	memories := rupaSearchMemoriesForChat(db, strings.Join(sig.Lines, " "), jid, sig.Chat.String(), 5)
 	states := rupaActiveStates(db, []string{jid})
 	stickers := rupaStickerCatalog(db)
 	perspective := rupaPerspective(db, sig.Chat.String())
@@ -218,16 +282,25 @@ func rupaDeliver(ctx *core.Context, db *sql.DB, p *rupaPending, decision rupaDec
 	if decision.Action == "tool" || decision.Action == "ignore" {
 		return
 	}
+	chatKey := rupaNormalizeChatJIDString(p.Chat.String())
 	jid, number := rupaRealJID(ctx, rupaCurrentStore())
 	name, _, _, _ := rupaUser(db, jid)
 	if name == "" {
 		name = number
 	}
+	counted := false
+	countInteraction := func() {
+		if counted || !rupaSendAllowed(db, p, runCtx) {
+			return
+		}
+		rupaBumpInteractions(db, jid, name)
+		counted = true
+	}
 	if decision.Perspective != "" {
-		rupaSetPerspective(db, p.Chat.String(), decision.Perspective)
+		rupaSetPerspective(db, chatKey, decision.Perspective)
 	}
 	if decision.Mark != "" {
-		rupaAddMemory(db, jid, p.Chat.String(), decision.Mark, decision.Importance, rupaTokenBlob(decision.Mark))
+		rupaAddMemory(db, jid, chatKey, decision.Mark, decision.Importance, rupaTokenBlob(decision.Mark))
 	}
 	explicitVoice := false
 	for _, line := range p.Lines {
@@ -266,6 +339,7 @@ func rupaDeliver(ctx *core.Context, db *sql.DB, p *rupaPending, decision rupaDec
 				}
 				_ = ctx.SendAudioWithWaveform(ogg, "audio/ogg; codecs=opus", true, uint32(len(ogg)/12000)+1, rupaWaveform(ogg))
 				<-rupaTTSSem
+				countInteraction()
 				return
 			}
 			<-rupaTTSSem
@@ -294,9 +368,9 @@ func rupaDeliver(ctx *core.Context, db *sql.DB, p *rupaPending, decision rupaDec
 	if !rupaSendAllowed(db, p, runCtx) {
 		return
 	}
-	rupaBumpInteractions(db, jid, name)
+	countInteraction()
 	go func() {
 		defer func() { _ = recover() }()
-		rupaRunSystem2(db, p.Chat.String(), jid, p.Lines)
+		rupaRunSystem2(db, chatKey, jid, p.Lines)
 	}()
 }

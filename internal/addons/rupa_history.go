@@ -7,11 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
 	"whatsbot-go/internal/core"
@@ -26,10 +28,15 @@ type rupaHistoryEntry struct {
 	At       time.Time
 }
 
+const (
+	rupaHistLimit    = 150
+	rupaHistMaxChats = 200
+	rupaHistMaxAge   = 7 * 24 * time.Hour
+)
+
 var (
 	rupaHistoryMu       sync.Mutex
 	rupaHistory         = map[string][]rupaHistoryEntry{}
-	rupaHistLimit       = 150
 	rupaTranscribeFn    = rupaTranscribe
 	rupaVideoHasAudioFn = rupaVideoHasAudio
 	rupaExtractAudioFn  = rupaExtractAudio
@@ -93,28 +100,68 @@ func rupaContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
 	return nil
 }
 
+func rupaContactDisplayName(ctx *core.Context, candidates ...string) string {
+	if ctx == nil || ctx.Store == nil {
+		return ""
+	}
+	try := func(c map[string]any) string {
+		for _, k := range []string{"verifiedName", "name", "notify"} {
+			if v, ok := c[k].(string); ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if c, ok := ctx.Store.Get(cand); ok {
+			if name := try(c); name != "" {
+				return name
+			}
+		}
+	}
+	candidateUsers := map[string]bool{}
+	for _, cand := range candidates {
+		if norm, ok := rupaNormalizeUserJIDString(cand); ok {
+			if j, err := types.ParseJID(norm); err == nil {
+				candidateUsers[j.User] = true
+			}
+		}
+	}
+	for key, contact := range ctx.Store.Snapshot() {
+		if strings.TrimSpace(key) == "" {
+			continue
+		}
+		matched := false
+		for _, alias := range rupaContactAliasJIDs(key, contact) {
+			if j, err := types.ParseJID(alias); err == nil && candidateUsers[j.User] {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			if name := try(contact); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
 func rupaAuthorLabel(ctx *core.Context, jid string) string {
 	if ctx == nil {
 		return "(" + jid + ")"
 	}
-	real := jid
-	if ctx != nil && ctx.Store != nil && strings.HasSuffix(jid, "@lid") {
-		if c, ok := ctx.Store.Get(jid); ok {
-			if pn, ok := c["pn"].(string); ok && pn != "" {
-				real = pn + "@s.whatsapp.net"
-			}
-		}
+	clean := rupaNormalizeChatJIDString(jid)
+	real := clean
+	if canonical := rupaCanonicalUserJIDString(ctx, ctx.Store, clean); canonical != "" {
+		real = canonical
 	}
-	name := real
-	if st := ctx.Store; st != nil {
-		if c, ok := st.Get(jid); ok {
-			for _, k := range []string{"verifiedName", "name", "notify"} {
-				if v, ok := c[k].(string); ok && strings.TrimSpace(v) != "" {
-					name = v
-					break
-				}
-			}
-		}
+	name := rupaContactDisplayName(ctx, clean, real)
+	if name == "" {
+		name = real
 	}
 	return name + " (@" + real + ")"
 }
@@ -126,7 +173,68 @@ func rupaStamp(t time.Time) string {
 	return t.Format("15:04")
 }
 
+func rupaSweepHistoryLocked(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for chat, entries := range rupaHistory {
+		if len(entries) == 0 {
+			delete(rupaHistory, chat)
+			continue
+		}
+		cut := 0
+		for cut < len(entries) && !entries[cut].At.IsZero() && now.Sub(entries[cut].At) > rupaHistMaxAge {
+			cut++
+		}
+		if cut > 0 {
+			entries = entries[cut:]
+			if len(entries) == 0 {
+				delete(rupaHistory, chat)
+				continue
+			}
+			rupaHistory[chat] = entries
+		}
+	}
+	if len(rupaHistory) <= rupaHistMaxChats {
+		return
+	}
+	type chatLast struct {
+		chat string
+		last time.Time
+	}
+	list := make([]chatLast, 0, len(rupaHistory))
+	for chat, entries := range rupaHistory {
+		last := time.Time{}
+		if len(entries) > 0 {
+			last = entries[len(entries)-1].At
+		}
+		list = append(list, chatLast{chat: chat, last: last})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].last.Equal(list[j].last) {
+			return list[i].last.Before(list[j].last)
+		}
+		return list[i].chat < list[j].chat
+	})
+	for _, item := range list {
+		if len(rupaHistory) <= rupaHistMaxChats {
+			break
+		}
+		delete(rupaHistory, item.chat)
+	}
+}
+
+func rupaSweepHistory(now time.Time) {
+	rupaHistoryMu.Lock()
+	rupaSweepHistoryLocked(now)
+	rupaHistoryMu.Unlock()
+}
+
 func rupaCacheHistory(chat string, e rupaHistoryEntry) {
+	chat = rupaNormalizeChatJIDString(chat)
+	if chat == "" {
+		return
+	}
 	rupaHistoryMu.Lock()
 	defer rupaHistoryMu.Unlock()
 	history := rupaHistory[chat]
@@ -144,9 +252,16 @@ func rupaCacheHistory(chat string, e rupaHistoryEntry) {
 		history = history[len(history)-rupaHistLimit:]
 	}
 	rupaHistory[chat] = history
+	if len(rupaHistory) > rupaHistMaxChats {
+		rupaSweepHistoryLocked(time.Now())
+	}
 }
 
 func rupaFindStanza(chat, id string) (rupaHistoryEntry, bool) {
+	chat = rupaNormalizeChatJIDString(chat)
+	if chat == "" || id == "" {
+		return rupaHistoryEntry{}, false
+	}
 	rupaHistoryMu.Lock()
 	defer rupaHistoryMu.Unlock()
 	for _, e := range rupaHistory[chat] {
@@ -209,7 +324,11 @@ func rupaExtractAudio(path string) ([]byte, time.Duration, error) {
 func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.Message) ([]byte, error)) (string, []byte) {
 	plain := rupaUnwrapMessage(msg.Message)
 	dl := func(m *waE2E.Message) []byte { b, _ := download(m); return b }
-	jid := msg.Info.Sender.String()
+	chatKey := rupaNormalizeChatJIDString(msg.Info.Chat.String())
+	jid := rupaNormalizeChatJIDString(msg.Info.Sender.String())
+	if canonical := rupaCanonicalUserJIDString(ctx, ctx.Store, jid); canonical != "" {
+		jid = canonical
+	}
 	label := rupaAuthorLabel(ctx, jid)
 	stamp := rupaStamp(msg.Info.Timestamp)
 	stanza := msg.Info.ID
@@ -218,7 +337,7 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 	if ci := rupaContextInfo(plain); ci != nil && ci.GetQuotedMessage() != nil {
 		cached := false
 		if stanzaID := ci.GetStanzaID(); stanzaID != "" {
-			if e, ok := rupaFindStanza(msg.Info.Chat.String(), stanzaID); ok {
+			if e, ok := rupaFindStanza(chatKey, stanzaID); ok {
 				quoted = fmt.Sprintf(" [respondiendo a %s (%s: %q)]", e.Name, e.Kind, e.Content)
 				cached = true
 			}
@@ -284,7 +403,7 @@ func rupaBuildLine(ctx *core.Context, msg *events.Message, download func(*waE2E.
 	} else if strings.Contains(line, "[NOTA DE VOZ") || strings.Contains(line, "[VIDEO CON AUDIO") {
 		kind = "AUDIO"
 	}
-	rupaCacheHistory(msg.Info.Chat.String(), rupaHistoryEntry{
+	rupaCacheHistory(chatKey, rupaHistoryEntry{
 		StanzaID: stanza, Author: jid, Name: label, Kind: kind, Content: text, At: time.Now(),
 	})
 	return line, stickerBytes
