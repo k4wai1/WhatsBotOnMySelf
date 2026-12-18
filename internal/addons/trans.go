@@ -19,14 +19,23 @@ import (
 
 // Variables inyectables para pruebas sin red.
 var (
-	transHTTPClient  = &http.Client{Timeout: 60 * time.Second}
-	transGroqURL     = "https://openrouter.ai/api/v1/audio/transcriptions"
-	transDeepSeekURL = "https://api.deepseek.com/chat/completions"
+	transHTTPClient    = &http.Client{Timeout: 60 * time.Second}
+	transOpenRouterURL = "https://openrouter.ai/api/v1/audio/transcriptions"
+	transGroqURL       = "https://api.groq.com/openai/v1/audio/transcriptions"
+	transDeepSeekURL   = "https://api.deepseek.com/chat/completions"
+	// Groq separa cuota diaria por modelo: se prueban los dos.
+	transGroqModels = []string{"whisper-large-v3-turbo", "whisper-large-v3"}
 
 	transDownloadMedia = func(ctx *core.Context, msg *waE2E.Message) ([]byte, error) {
 		return ctx.Download(msg)
 	}
 )
+
+// transConfigured indica si hay alguna API key para transcribir.
+func transConfigured() bool {
+	return strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")) != "" ||
+		strings.TrimSpace(os.Getenv("GROQ_API_KEY")) != ""
+}
 
 const transDeepSeekSystemPrompt = "Eres un editor de texto experto. Tu única tarea es tomar la transcripción de voz proporcionada y limpiarla: elimina muletillas, tartamudeos y repeticiones innecesarias, y corrige errores gramaticales. Es de suma importancia que mantengas estrictamente el mismo idioma en el que está hablada la transcripción original. No añadas introducciones, explicaciones, ni comentarios extra. Solo devuelve el texto limpio."
 
@@ -41,7 +50,40 @@ const (
 	transHTTPTimeout   = 60 * time.Second
 )
 
-// transTranscribir sube el audio a Groq y devuelve la transcripción.
+type transAttempt struct {
+	label string
+	url   string
+	key   string
+	model string
+}
+
+// transAttempts arma la cadena de proveedores para transcribir:
+// OpenRouter (whisper-large-v3-turbo) y Groq (turbo y large-v3) según las
+// claves configuradas. Así un 429 diario de un modelo no deja a Rupa sorda.
+func transAttempts() []transAttempt {
+	out := []transAttempt{}
+	if key := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); key != "" {
+		out = append(out, transAttempt{
+			label: "openrouter", url: transOpenRouterURL, key: key,
+			model: "openai/whisper-large-v3-turbo",
+		})
+	}
+	if key := strings.TrimSpace(os.Getenv("GROQ_API_KEY")); key != "" {
+		for _, model := range transGroqModels {
+			out = append(out, transAttempt{label: "groq", url: transGroqURL, key: key, model: model})
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, transAttempt{
+			label: "openrouter", url: transOpenRouterURL,
+			model: "openai/whisper-large-v3-turbo",
+		})
+	}
+	return out
+}
+
+// transTranscribir sube el audio y devuelve la transcripción, rotando de
+// proveedor/modelo ante 429, 5xx, red o respuestas vacías.
 func transTranscribir(data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("audio vacío")
@@ -49,6 +91,24 @@ func transTranscribir(data []byte) (string, error) {
 	if len(data) > transMaxAudioBytes {
 		return "", fmt.Errorf("audio excede %d bytes", transMaxAudioBytes)
 	}
+	var lastErr error
+	for _, attempt := range transAttempts() {
+		text, err := transTranscribirAttempt(data, attempt)
+		if err == nil && strings.TrimSpace(text) != "" {
+			return text, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("%s (%s) no devolvió texto", attempt.label, attempt.model)
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("transcripción no disponible")
+	}
+	return "", lastErr
+}
+
+func transTranscribirAttempt(data []byte, attempt transAttempt) (string, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	file, err := writer.CreateFormFile("file", "audio.ogg")
@@ -58,7 +118,7 @@ func transTranscribir(data []byte) (string, error) {
 	if _, err := file.Write(data); err != nil {
 		return "", err
 	}
-	if err := writer.WriteField("model", "openai/whisper-large-v3-turbo"); err != nil {
+	if err := writer.WriteField("model", attempt.model); err != nil {
 		return "", err
 	}
 	if err := writer.WriteField("response_format", "json"); err != nil {
@@ -70,25 +130,23 @@ func transTranscribir(data []byte) (string, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), transHTTPTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, transGroqURL, &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, attempt.url, &body)
 	if err != nil {
 		return "", err
 	}
-	key := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
-	if key == "" {
-		key = strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+	if attempt.key != "" {
+		req.Header.Set("Authorization", "Bearer "+attempt.key)
 	}
-	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	res, err := transHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s (%s): %w", attempt.label, attempt.model, err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 512))
-		return "", fmt.Errorf("Error en Groq: %s: %s", http.StatusText(res.StatusCode), strings.TrimSpace(string(body)))
+		detail, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return "", fmt.Errorf("%s (%s) HTTP %d: %s", attempt.label, attempt.model, res.StatusCode, strings.TrimSpace(string(detail)))
 	}
 
 	var parsed struct {
@@ -98,7 +156,7 @@ func transTranscribir(data []byte) (string, error) {
 		return "", err
 	}
 	if strings.TrimSpace(parsed.Text) == "" {
-		return "", fmt.Errorf("Groq no devolvió texto.")
+		return "", fmt.Errorf("%s (%s) no devolvió texto", attempt.label, attempt.model)
 	}
 	return parsed.Text, nil
 }

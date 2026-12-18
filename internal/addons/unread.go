@@ -3,14 +3,12 @@
 package addons
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"strconv"
@@ -309,7 +307,7 @@ func unreadHandleIncoming(client *whatsmeow.Client, msg *events.Message) {
 	}
 
 	audio := msg.Message.GetAudioMessage()
-	if audio != nil && os.Getenv("GROQ_API_KEY") != "" {
+	if audio != nil && transConfigured() {
 		transcribed, err := unreadTranscribeShared(client, msg, audio)
 		if err != nil {
 			slog.Error("❌ [unread] Error transcribiendo audio", "error", err)
@@ -463,46 +461,6 @@ func unreadTranscribeAudio(client *whatsmeow.Client, audio *waE2E.AudioMessage) 
 	if len(data) > unreadTransMaxAudio {
 		return "", fmt.Errorf("audio excede %d bytes", unreadTransMaxAudio)
 	}
-
-	var buf bytes.Buffer
-	writer := multipart.NewWriter(&buf)
-	part, err := writer.CreateFormFile("file", "audio.ogg")
-	if err != nil {
-		return "", err
-	}
-	if _, err := part.Write(data); err != nil {
-		return "", err
-	}
-	_ = writer.WriteField("model", "whisper-large-v3")
-	_ = writer.WriteField("response_format", "json")
-	_ = writer.WriteField("language", "es")
-	if err := writer.Close(); err != nil {
-		return "", err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.groq.com/openai/v1/audio/transcriptions", &buf)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+os.Getenv("GROQ_API_KEY"))
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 512))
-		return "", fmt.Errorf("Groq HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var parsed struct {
-		Text string `json:"text"`
-	}
-	if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
-		return "", err
-	}
-	return parsed.Text, nil
+	// Misma cadena con fallback que Rupa y .tr (OpenRouter → Groq turbo/large).
+	return transTranscribir(data)
 }

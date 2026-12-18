@@ -20,16 +20,18 @@ func transSetup(t *testing.T, groq, deepseek http.HandlerFunc) {
 	dsSrv := httptest.NewServer(deepseek)
 	t.Cleanup(dsSrv.Close)
 
-	prevGroq, prevDS := transGroqURL, transDeepSeekURL
+	prevGroq, prevOR, prevDS := transGroqURL, transOpenRouterURL, transDeepSeekURL
 	transGroqURL = groqSrv.URL
+	transOpenRouterURL = groqSrv.URL
 	transDeepSeekURL = dsSrv.URL
+	t.Setenv("OPENROUTER_API_KEY", "clave-openrouter-prueba")
+	t.Setenv("GROQ_API_KEY", "clave-groq-prueba")
 	prevDownload := transDownloadMedia
 	transDownloadMedia = func(*core.Context, *waE2E.Message) ([]byte, error) {
 		return []byte("audio"), nil
 	}
 	t.Cleanup(func() {
-		transGroqURL = prevGroq
-		transDeepSeekURL = prevDS
+		transGroqURL, transOpenRouterURL, transDeepSeekURL = prevGroq, prevOR, prevDS
 		transDownloadMedia = prevDownload
 	})
 }
@@ -168,5 +170,68 @@ func TestTransGroqFalla(t *testing.T) {
 	}
 	if len(c.reactions) != 2 || c.reactions[0] != "⏳" || c.reactions[1] != "❌" {
 		t.Fatalf("reacciones inesperadas: %#v", c.reactions)
+	}
+}
+
+func TestTransFallbackOpenRouterAGroq(t *testing.T) {
+	primaryCalls, fallbackCalls := 0, 0
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls++
+		http.Error(w, "rate limit", http.StatusTooManyRequests)
+	}))
+	t.Cleanup(primary.Close)
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls++
+		transJSON(w, `{"text":"transcripción fallback"}`)
+	}))
+	t.Cleanup(fallback.Close)
+
+	prevOR, prevGroq := transOpenRouterURL, transGroqURL
+	transOpenRouterURL, transGroqURL = primary.URL, fallback.URL
+	t.Cleanup(func() { transOpenRouterURL, transGroqURL = prevOR, prevGroq })
+	t.Setenv("OPENROUTER_API_KEY", "clave-or")
+	t.Setenv("GROQ_API_KEY", "clave-gr")
+
+	got, err := transTranscribir([]byte("audio ogg"))
+	if err != nil {
+		t.Fatalf("transTranscribir: %v", err)
+	}
+	if got != "transcripción fallback" {
+		t.Fatalf("texto=%q", got)
+	}
+	if primaryCalls != 1 || fallbackCalls != 1 {
+		t.Fatalf("llamadas primary=%d fallback=%d", primaryCalls, fallbackCalls)
+	}
+}
+
+func TestTransFallbackGroqModelos(t *testing.T) {
+	models := []string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		model := r.FormValue("model")
+		models = append(models, model)
+		if model == "whisper-large-v3-turbo" {
+			http.Error(w, "rpd turbo", http.StatusTooManyRequests)
+			return
+		}
+		transJSON(w, `{"text":"ok large"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	prevOR, prevGroq := transOpenRouterURL, transGroqURL
+	transOpenRouterURL, transGroqURL = srv.URL, srv.URL
+	t.Cleanup(func() { transOpenRouterURL, transGroqURL = prevOR, prevGroq })
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("GROQ_API_KEY", "clave-gr")
+
+	got, err := transTranscribir([]byte("audio ogg"))
+	if err != nil {
+		t.Fatalf("transTranscribir: %v", err)
+	}
+	if got != "ok large" || len(models) != 2 || models[0] != "whisper-large-v3-turbo" || models[1] != "whisper-large-v3" {
+		t.Fatalf("texto=%q modelos=%v", got, models)
 	}
 }
