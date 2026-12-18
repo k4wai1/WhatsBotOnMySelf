@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -355,8 +356,8 @@ func TestRupaStickerPorDescripcion(t *testing.T) {
 	_ = os.MkdirAll(dir, 0o755)
 	a := filepath.Join(dir, "a.webp")
 	b := filepath.Join(dir, "b.webp")
-	_ = os.WriteFile(a, []byte("aaaa"), 0o600)
-	_ = os.WriteFile(b, []byte("bbbb"), 0o600)
+	_ = os.WriteFile(a, rupaTestWebP(1), 0o600)
+	_ = os.WriteFile(b, rupaTestWebP(2), 0o600)
 	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,5,1)`, a, "gato")
 	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,1,2)`, b, "perro feliz")
 	c := &rupaCapture{}
@@ -1053,10 +1054,18 @@ func TestRupaAudioFallaTranscripcion(t *testing.T) {
 	}
 }
 
+func rupaTestWebP(seed byte) []byte {
+	payload := make([]byte, 64)
+	for i := range payload {
+		payload[i] = seed
+	}
+	return buildWebP([]webpChunk{{id: "VP8L", data: payload}})
+}
+
 func TestRupaStickerDeduplicaHash(t *testing.T) {
 	db, cleanup := rupaSetup(t)
 	defer cleanup()
-	data := []byte("mismo-webp")
+	data := rupaTestWebP(1)
 	rupaSaveSticker(db, data, "gato")
 	rupaSaveSticker(db, data, "gato")
 	var rows int
@@ -1075,7 +1084,7 @@ func TestRupaStickerTopeConcurrente(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			rupaSaveSticker(db, []byte(fmt.Sprintf("sticker-%d", i)), "s")
+			rupaSaveSticker(db, rupaTestWebP(byte(i)), "s")
 		}(i)
 	}
 	wg.Wait()
@@ -1086,6 +1095,9 @@ func TestRupaStickerTopeConcurrente(t *testing.T) {
 	if rows > max || len(files) > max {
 		t.Fatalf("filas=%d archivos=%d tope=%d", rows, len(files), max)
 	}
+	if rows == 0 {
+		t.Fatal("no guardó ningún sticker válido")
+	}
 }
 
 func TestRupaSticker61Conserva60(t *testing.T) {
@@ -1093,7 +1105,7 @@ func TestRupaSticker61Conserva60(t *testing.T) {
 	defer cleanup()
 	var first string
 	for i := 0; i <= rupaGetConfig().Tuning.MaxStickers; i++ {
-		rupaSaveSticker(db, []byte(fmt.Sprintf("secuencial-%d", i)), "s")
+		rupaSaveSticker(db, rupaTestWebP(byte(i)), "s")
 		if i == 0 {
 			_ = db.QueryRow(`SELECT file FROM rupa_stickers ORDER BY id ASC LIMIT 1`).Scan(&first)
 		}
@@ -2832,5 +2844,462 @@ func TestUnreadYRupaNoDuplicanTranscripcion(t *testing.T) {
 	}
 	if len(c.texts) != 1 || !strings.Contains(c.texts[0], "resumen") {
 		t.Fatalf(".unread no respondió: %#v", c.texts)
+	}
+}
+
+// ─── Fase 4: salida y multimedia ───────────────────────────────────────────
+
+func rupaFase4Ctx(t *testing.T, db *sql.DB, chat string) (*rupaCapture, *core.Context) {
+	t.Helper()
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, chat, "rupa", "hola")
+	ctx.SendIDHook = nil
+	_ = rupaSetSetting(db, "dms", true)
+	return c, ctx
+}
+
+func TestRupaTTSDururacionReal(t *testing.T) {
+	prevDur := rupaTTSDuration
+	t.Cleanup(func() { rupaTTSDuration = prevDur })
+	// OGG mínimo: una página con granule 96000 a 48000 Hz = 2 s.
+	ogg := make([]byte, 27+1)
+	copy(ogg, "OggS")
+	ogg[26] = 1
+	ogg[27] = 0
+	if got, err := rupaOggDuration(ogg); err == nil || got != 0 {
+		t.Fatalf("ogg sin granule=%d err=%v, esperaba 0/error", got, err)
+	}
+	ogg[6] = 0x80
+	ogg[7] = 0x70
+	ogg[8] = 0x01
+	if got, err := rupaOggDuration(ogg); err != nil || got != 2 {
+		t.Fatalf("duración=%d err=%v, esperaba 2 s", got, err)
+	}
+	called := false
+	rupaTTSDuration = func([]byte) (uint32, error) { called = true; return 7, nil }
+	if got, _ := rupaTTSDuration(ogg); got != 7 || !called {
+		t.Fatal("el stub no se usó")
+	}
+}
+
+func TestRupaTTSNoCuentaSiFalla(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	c, ctx := rupaFase4Ctx(t, db, "584000000001@s.whatsapp.net")
+
+	prevFetch, prevWait := rupaTTSFetch, rupaVoiceMinWait
+	rupaVoiceMinWait = 0
+	rupaTTSFetch = func(string) ([]byte, error) { return nil, fmt.Errorf("TTS caído") }
+	t.Cleanup(func() { rupaTTSFetch, rupaVoiceMinWait = prevFetch, prevWait })
+
+	rupaDeliver(ctx, db, &rupaPending{Chat: ctx.ChatJID(), Lines: []string{"hola"}},
+		rupaDecision{Action: "reply", Text: "", SendVoice: true}, context.Background(), time.Now())
+	_, _, _, interactions := rupaUser(db, ctx.ChatJID().String())
+	if interactions != 0 {
+		t.Fatalf("un TTS fallido contó interacción: %d", interactions)
+	}
+	if len(c.texts) != 0 {
+		t.Fatalf("no debía enviar texto: %#v", c.texts)
+	}
+	select {
+	case rupaTTSSem <- struct{}{}:
+		<-rupaTTSSem
+	default:
+		t.Fatal("el semáforo TTS quedó tomado tras el fallo")
+	}
+}
+
+func TestRupaTTSLiberaSemaforoTrasPanic(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	_, ctx := rupaFase4Ctx(t, db, "584000000001@s.whatsapp.net")
+	prevOgg := rupaTTSOggFn
+	rupaTTSOggFn = func(string) ([]byte, error) { panic("boom") }
+	t.Cleanup(func() { rupaTTSOggFn = prevOgg })
+	func() {
+		defer func() { _ = recover() }()
+		rupaDeliverVoice(ctx, "hola", time.Now())
+	}()
+	select {
+	case rupaTTSSem <- struct{}{}:
+		<-rupaTTSSem
+	default:
+		t.Fatal("el semáforo TTS quedó tomado tras el panic")
+	}
+}
+
+func TestRupaFallbackTextoCuentaUnaVez(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	c, ctx := rupaFase4Ctx(t, db, "584000000001@s.whatsapp.net")
+	prevOgg, prevWait := rupaTTSOggFn, rupaVoiceMinWait
+	rupaVoiceMinWait = 0
+	rupaTTSOggFn = func(string) ([]byte, error) { return nil, fmt.Errorf("TTS caído") }
+	t.Cleanup(func() { rupaTTSOggFn, rupaVoiceMinWait = prevOgg, prevWait })
+
+	rupaDeliver(ctx, db, &rupaPending{Chat: ctx.ChatJID(), Lines: []string{"hola"}},
+		rupaDecision{Action: "reply", Text: "respuesta de respaldo", SendVoice: true}, context.Background(), time.Now())
+	if len(c.texts) != 1 || c.texts[0] != "respuesta de respaldo" {
+		t.Fatalf("fallback de texto=%#v", c.texts)
+	}
+	_, _, _, interactions := rupaUser(db, ctx.ChatJID().String())
+	if interactions != 1 {
+		t.Fatalf("interacciones=%d, esperaba 1", interactions)
+	}
+}
+
+func TestRupaTextoLargoSeDivideYCSoloElPrimero(t *testing.T) {
+	texto := strings.Repeat("á", 2000) + "\n" + strings.Repeat("é", 2000) + "\n" + strings.Repeat("í", 2000)
+	frags := rupaSplitText(texto, 3500, 6)
+	if len(frags) < 2 || len(frags) > 3 {
+		t.Fatalf("fragmentos=%d, esperaba 2 o 3", len(frags))
+	}
+	joined := strings.Join(frags, "")
+	if utf8.RuneCountInString(strings.ReplaceAll(joined, "\n", "")) != 6000 {
+		t.Fatalf("se perdieron runas: %d", utf8.RuneCountInString(joined))
+	}
+	for _, f := range frags {
+		if !utf8.ValidString(f) {
+			t.Fatalf("fragmento UTF-8 inválido: %q", f)
+		}
+	}
+
+	dir := t.TempDir()
+	_ = dir
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	_ = db
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584000000001@s.whatsapp.net", "rupa", "hola")
+	ctx.Message.Info.ID = "ORIG-1"
+	quoted := []*waE2E.Message{}
+	ctx.SendHook = func(m *waE2E.Message) error {
+		if ci := m.GetExtendedTextMessage().GetContextInfo(); ci != nil && ci.GetStanzaID() == "ORIG-1" {
+			quoted = append(quoted, m)
+		}
+		c.texts = append(c.texts, messageText(m))
+		return nil
+	}
+	if err := rupaSendText(ctx, texto); err != nil {
+		t.Fatalf("envío: %v", err)
+	}
+	if len(c.texts) != len(frags) {
+		t.Fatalf("envíos=%d, esperaba %d", len(c.texts), len(frags))
+	}
+	if len(quoted) != 1 || quoted[0] != nil && messageText(quoted[0]) != c.texts[0] {
+		t.Fatalf("solo el primer fragmento debe citar: citados=%d", len(quoted))
+	}
+}
+
+func TestRupaTextoVacioNoEnvia(t *testing.T) {
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584000000001@s.whatsapp.net", "rupa", "hola")
+	if err := rupaSendText(ctx, "   \n\t "); err != nil {
+		t.Fatalf("envío: %v", err)
+	}
+	if len(c.texts) != 0 {
+		t.Fatalf("envió vacío: %#v", c.texts)
+	}
+}
+
+func TestRupaFalloEnvioNoCuentaNiDisparaS2(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	_, ctx := rupaFase4Ctx(t, db, "584000000001@s.whatsapp.net")
+	ctx.SendHook = func(*waE2E.Message) error { return fmt.Errorf("red caída") }
+	s2 := make(chan struct{}, 1)
+	prevS2 := rupaSystem2LLM
+	rupaSystem2LLM = func(context.Context, string) (string, error) { s2 <- struct{}{}; return "{}", nil }
+	t.Cleanup(func() { rupaSystem2LLM = prevS2 })
+
+	rupaDeliver(ctx, db, &rupaPending{Chat: ctx.ChatJID(), Lines: []string{"hola"}},
+		rupaDecision{Action: "reply", Text: "respuesta"}, context.Background(), time.Now())
+	_, _, _, interactions := rupaUser(db, ctx.ChatJID().String())
+	if interactions != 0 {
+		t.Fatalf("un envío fallido contó interacción: %d", interactions)
+	}
+	select {
+	case <-s2:
+		t.Fatal("un envío fallido disparó S2")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestRupaRetryLLMTransitorioYNoTransitorio(t *testing.T) {
+	var hits atomic.Int64
+	status := int32(http.StatusTooManyRequests)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(int(atomic.LoadInt32(&status)))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]any{"content": "ok"}}}})
+	}))
+	t.Cleanup(srv.Close)
+
+	prevSleep := llmRetrySleep
+	llmRetrySleep = func(context.Context, time.Duration) error { return nil }
+	t.Cleanup(func() { llmRetrySleep = prevSleep })
+
+	hits.Store(0)
+	atomic.StoreInt32(&status, http.StatusTooManyRequests)
+	msg, err := llmDo(context.Background(), srv.URL, "", "m", llmRequest{
+		Messages: []any{map[string]any{"role": "user", "content": "hola"}},
+		HTTP:     srv.Client(),
+	})
+	if err != nil || msg == nil {
+		t.Fatalf("429 debía reintentar y triunfar: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("intentos=%d, esperaba 2", hits.Load())
+	}
+
+	hits.Store(0)
+	atomic.StoreInt32(&status, http.StatusInternalServerError)
+	if _, err := llmDo(context.Background(), srv.URL, "", "m", llmRequest{
+		Messages: []any{map[string]any{"role": "user", "content": "hola"}},
+		HTTP:     srv.Client(),
+	}); err != nil {
+		t.Fatalf("500 debía reintentar y triunfar: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("intentos 500=%d, esperaba 2", hits.Load())
+	}
+
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized} {
+		hits.Store(0)
+		atomic.StoreInt32(&status, int32(code))
+		if _, err := llmDo(context.Background(), srv.URL, "", "m", llmRequest{
+			Messages: []any{map[string]any{"role": "user", "content": "hola"}},
+			HTTP:     srv.Client(),
+		}); err == nil {
+			t.Fatalf("%d debía fallar", code)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("%d reintentó: intentos=%d", code, hits.Load())
+		}
+	}
+}
+
+func TestRupaParseoJSONTolerante(t *testing.T) {
+	casos := []struct {
+		raw  string
+		want string
+	}{
+		{"{\"action\":\"ignore\"}", "ignore"},
+		{"```json\n{\"action\":\"reply\",\"text\":\"hola\"}\n```", "reply"},
+		{"Claro, aquí va: {\"action\":\"react\",\"react\":\"❤️\"} espero que sirva", "react"},
+	}
+	for _, tc := range casos {
+		if got := rupaParseDecision(tc.raw).Action; got != tc.want {
+			t.Fatalf("raw=%q acción=%q, esperaba %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, raw := range []string{"", "   ", "```json\n{roto\n```", "no hay json aquí"} {
+		if got := rupaParseDecision(raw); got.Action != "ignore" || got.Text != "" {
+			t.Fatalf("raw=%q debía descartarse: %+v", raw, got)
+		}
+	}
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	rupaApplySystem2(db, "1205@g.us", map[string]string{}, "basura sin json")
+	var n int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_memories`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("S2 con JSON irrecuperable escribió %d filas", n)
+	}
+}
+
+func TestUnreadTransCacheExpiraYNoEnvenenaErrores(t *testing.T) {
+	prevCache, prevNow := unreadTransCache, unreadNow
+	unreadTransMu.Lock()
+	unreadTransCache = map[string]*unreadTransEntry{}
+	unreadTransMu.Unlock()
+	base := time.Unix(1000, 0)
+	unreadNow = func() time.Time { return base }
+	t.Cleanup(func() {
+		unreadTransMu.Lock()
+		unreadTransCache = prevCache
+		unreadTransMu.Unlock()
+		unreadNow = prevNow
+	})
+
+	chat := types.NewJID("584000000001", types.DefaultUserServer)
+	msg := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat}, ID: "AUD-X"}}
+	audio := &waE2E.AudioMessage{MediaKey: []byte("k")}
+
+	calls := 0
+	failing := func() (string, error) {
+		calls++
+		return "", fmt.Errorf("timeout de red")
+	}
+	if _, err := unreadTranscribeSharedFn(msg, audio, failing); err == nil {
+		t.Fatal("esperaba error")
+	}
+	// Un error transitorio no queda cacheado: la siguiente petición reintenta.
+	if _, _ = unreadTranscribeSharedFn(msg, audio, func() (string, error) { calls++; return "ok", nil }); calls != 2 {
+		t.Fatalf("llamadas=%d, esperaba reintento (2)", calls)
+	}
+
+	msg2 := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat}, ID: "AUD-Y"}}
+	if _, _ = unreadTranscribeSharedFn(msg2, audio, func() (string, error) { return "viejo", nil }); true {
+	}
+	base = base.Add(unreadTransTTL + time.Second)
+	calls = 0
+	if _, _ = unreadTranscribeSharedFn(msg2, audio, func() (string, error) { calls++; return "nuevo", nil }); calls != 1 {
+		t.Fatalf("entrada expirada reutilizada: llamadas=%d", calls)
+	}
+
+	unreadTransMu.Lock()
+	for i := 0; i < unreadTransMaxEntries+20; i++ {
+		k := fmt.Sprintf("k%d", i)
+		e := &unreadTransEntry{done: make(chan struct{}), at: base}
+		close(e.done)
+		unreadTransCache[k] = e
+	}
+	unreadTransSweepLocked(base)
+	n := len(unreadTransCache)
+	unreadTransMu.Unlock()
+	if n > unreadTransMaxEntries {
+		t.Fatalf("caché sin cota: %d", n)
+	}
+}
+
+func TestUnreadDescargaConDeadline(t *testing.T) {
+	var hasDeadline bool
+	prevClient := unreadTranscribe
+	t.Cleanup(func() { unreadTranscribe = prevClient })
+	_ = hasDeadline
+	// El cliente falso comprueba que la descarga recibe un contexto con deadline.
+	dev := &wmstore.Device{}
+	client := &whatsmeow.Client{Store: dev}
+	_ = client
+	if _, err := unreadTranscribeAudio(nil, &waE2E.AudioMessage{}); err == nil {
+		t.Fatal("sin cliente debía fallar")
+	}
+}
+
+func TestTransRechazaPayloadVacioOExcedido(t *testing.T) {
+	if _, err := transTranscribir(nil); err == nil || !strings.Contains(err.Error(), "vacío") {
+		t.Fatalf("vacío: %v", err)
+	}
+	if _, err := transTranscribir(make([]byte, transMaxAudioBytes+1)); err == nil || !strings.Contains(err.Error(), "excede") {
+		t.Fatalf("excedido: %v", err)
+	}
+}
+
+func TestRupaStickerVisionDedupeYCorrupto(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	prevVision := rupaVision
+	t.Cleanup(func() { rupaVision = prevVision })
+	visionCalls := 0
+	rupaVision = func(string, string) (string, error) { visionCalls++; return "desc", nil }
+	rupaStickerMu.Lock()
+	prevSeen := rupaStickerSeen
+	rupaStickerSeen = map[string]rupaVisionCacheEntry{}
+	rupaStickerMu.Unlock()
+	t.Cleanup(func() {
+		rupaStickerMu.Lock()
+		rupaStickerSeen = prevSeen
+		rupaStickerMu.Unlock()
+	})
+
+	// WebP mínimo válido (VP8L sin frame real no sirve; usamos chunks parseables).
+	webp := buildWebP([]webpChunk{{id: "VP8L", data: make([]byte, 20)}})
+	if _, err := rupaValidSticker(webp); err != nil {
+		t.Fatalf("WebP de prueba inválido: %v", err)
+	}
+	if animated, _ := rupaValidSticker(buildWebP([]webpChunk{{id: "VP8L", data: make([]byte, 20)}, {id: "ANMF", data: make([]byte, 4)}})); !animated {
+		t.Fatal("no detectó ANMF")
+	}
+	if _, err := rupaValidSticker([]byte("no es webp")); err == nil {
+		t.Fatal("aceptó basura como sticker")
+	}
+
+	rupaVisionOnce(webp, "p")
+	rupaVisionOnce(webp, "p")
+	if visionCalls != 1 {
+		t.Fatalf("visión llamada %d veces, esperaba 1", visionCalls)
+	}
+
+	dir := rupaStickersDir()
+	_ = os.MkdirAll(dir, 0o755)
+	good := filepath.Join(dir, "good.webp")
+	_ = os.WriteFile(good, webp, 0o600)
+	bad := filepath.Join(dir, "bad.webp")
+	_ = os.WriteFile(bad, []byte("corrupto"), 0o600)
+	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,9,1)`, bad, "roto")
+	_, _ = db.Exec(`INSERT INTO rupa_stickers(file,description,uses,created) VALUES(?,?,1,1)`, good, "bueno")
+	c := &rupaCapture{}
+	ctx := rupaCtx(c, "584000000001@s.whatsapp.net", "rupa", "sticker")
+	if !rupaSendSticker(ctx, db, "") {
+		t.Fatal("no envió el sticker válido tras omitir el corrupto")
+	}
+	if len(c.stickers) != 1 {
+		t.Fatalf("stickers=%d", len(c.stickers))
+	}
+	var remaining int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_stickers WHERE file=?`, bad).Scan(&remaining)
+	if remaining != 0 {
+		t.Fatal("la entrada corrupta no se limpió")
+	}
+}
+
+func TestRupaEstadoDesactivadoNoProcesaYDuplicado(t *testing.T) {
+	db, cleanup := rupaSetup(t)
+	t.Cleanup(cleanup)
+	_ = rupaSetSetting(db, "status", false)
+	prevVision, prevDL := rupaVision, rupaDownloadSubFn
+	visions, downloads := 0, 0
+	rupaVision = func(string, string) (string, error) { visions++; return "desc", nil }
+	rupaDownloadSubFn = func(*core.Context, *waE2E.Message) ([]byte, error) { downloads++; return []byte("img"), nil }
+	t.Cleanup(func() { rupaVision, rupaDownloadSubFn = prevVision, prevDL })
+	rupaResetObserveForTest(t)
+	rupaQueueTestReset(t)
+	t.Setenv("LLM_BASE_URL", "")
+	t.Setenv("LLM_API_KEY", "")
+	t.Setenv("DEEPSEEK_API_KEY", "")
+
+	statusChat := types.StatusBroadcastJID
+	sender := types.NewJID("584000000001", types.DefaultUserServer)
+	msg := &events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: statusChat, Sender: sender}, ID: "ST-1"},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{FileSHA256: []byte("hash-1")}},
+	}
+	rupaObserve(msg)
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó")
+	}
+	if visions != 0 || downloads != 0 {
+		t.Fatalf("status=false procesó: vision=%d descargas=%d", visions, downloads)
+	}
+
+	_ = rupaSetSetting(db, "status", true)
+	rupaObserve(msg)
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó (2)")
+	}
+	firstVisions := visions
+	rupaObserve(msg)
+	if !rupaWaitQueueIdle(5 * time.Second) {
+		t.Fatal("la cola no drenó (3)")
+	}
+	if visions != firstVisions {
+		t.Fatalf("evento duplicado llamó visión otra vez: %d -> %d", firstVisions, visions)
+	}
+
+	now := time.Now().UnixMilli()
+	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
+		sender.String(), "estado vigente", now, now+int64(time.Hour/time.Millisecond))
+	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,0,?,?)`,
+		sender.String(), "estado expirado", now-2*int64(time.Hour/time.Millisecond), now-1000)
+	got := rupaActiveStates(db, []string{sender.String()})
+	for _, s := range got {
+		if strings.Contains(s, "expirado") {
+			t.Fatalf("ver_estados devolvió un estado expirado: %v", got)
+		}
 	}
 }

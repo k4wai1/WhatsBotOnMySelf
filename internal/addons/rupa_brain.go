@@ -69,15 +69,56 @@ type rupaDecision struct {
 
 func rupaParseDecision(raw string) rupaDecision {
 	var d rupaDecision
-	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "```json", ""), "```", ""))
-	if err := json.Unmarshal([]byte(s), &d); err == nil {
-		if d.Action == "" {
-			d.Action = "reply"
-		}
-		return d
+	s, ok := rupaExtractJSONObject(raw)
+	if !ok {
+		slog.Warn("rupa: S1 descartado", "motivo", "sin objeto JSON válido")
+		return rupaDecision{Action: "ignore"}
 	}
-	// Respuesta en texto plano: se toma como réplica normal.
-	return rupaDecision{Action: "reply", Text: strings.TrimSpace(s)}
+	if err := json.Unmarshal([]byte(s), &d); err != nil {
+		slog.Warn("rupa: S1 descartado", "motivo", "JSON inválido", "error", err)
+		return rupaDecision{Action: "ignore"}
+	}
+	if d.Action == "" {
+		d.Action = "reply"
+	}
+	return d
+}
+
+// rupaExtractJSONObject acepta un objeto JSON crudo, envuelto en fences
+// Markdown o rodeado de texto breve, y lo devuelve limpio. Rechaza salidas
+// vacías o sin un único objeto JSON completo.
+func rupaExtractJSONObject(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	s = strings.TrimPrefix(s, "\ufeff")
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		}
+		if end := strings.LastIndex(s, "```"); end >= 0 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+	if json.Valid([]byte(s)) && strings.HasPrefix(s, "{") {
+		return s, true
+	}
+	start := strings.IndexByte(s, '{')
+	for start >= 0 {
+		dec := json.NewDecoder(strings.NewReader(s[start:]))
+		var obj map[string]any
+		if err := dec.Decode(&obj); err == nil {
+			return s[start : start+int(dec.InputOffset())], true
+		}
+		next := strings.IndexByte(s[start+1:], '{')
+		if next < 0 {
+			break
+		}
+		start += 1 + next
+	}
+	return "", false
 }
 
 func rupaSummarizeMemories(ctx context.Context, facts []string) (string, error) {
@@ -463,7 +504,11 @@ func rupaApplySystem2(db *sql.DB, chat string, allowed map[string]string, raw st
 		rupaS2LogDrop("chat", "chat vacío")
 		return
 	}
-	cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "```json", ""), "```", ""))
+	cleaned, ok := rupaExtractJSONObject(raw)
+	if !ok {
+		slog.Warn("rupa: S2 descartado", "motivo", "sin objeto JSON válido")
+		return
+	}
 	var payload rupaS2Payload
 	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
 		slog.Warn("rupa: S2 descartado", "motivo", "JSON inválido", "error", err)
@@ -574,7 +619,11 @@ func rupaRunSystem2(db *sql.DB, chat, jid string, lines []string) {
 	sort.Strings(validList)
 	prompt := fmt.Sprintf("CHAT %s\nJIDS VÁLIDOS DEL LOTE: %s\nMENSAJES:\n- %s\nRECUERDOS ACTIVOS (id: texto):\n%s",
 		chat, strings.Join(validList, ", "), strings.Join(lines, "\n- "), active)
-	raw, err := rupaSystem2LLM(context.Background(), prompt)
+	raw, err := func() (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		return rupaSystem2LLM(ctx, prompt)
+	}()
 	if err != nil {
 		slog.Warn("rupa: S2 falló", "error", err)
 		return

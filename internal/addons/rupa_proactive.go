@@ -4,13 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 
 	"whatsbot-go/internal/core"
 )
@@ -278,6 +281,125 @@ func rupaProactiveEvaluate(db *sql.DB, sig rupaProactiveSignal) {
 	rupaDeliver(ctx, db, p, decision, llmCtx, time.Now())
 }
 
+const (
+	rupaMaxTextRunes = 3500
+	rupaMaxFragments = 6
+)
+
+// rupaSplitText divide texto largo en fragmentos UTF-8 válidos por párrafos,
+// líneas o palabras. Si supera el tope de fragmentos, trunca con aviso limpio.
+func rupaSplitText(text string, maxRunes, maxFragments int) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	if maxRunes <= 0 {
+		maxRunes = rupaMaxTextRunes
+	}
+	if maxFragments <= 0 {
+		maxFragments = rupaMaxFragments
+	}
+	runes := []rune(text)
+	out := []string{}
+	for len(runes) > 0 {
+		if len(runes) <= maxRunes {
+			if chunk := strings.TrimSpace(string(runes)); chunk != "" {
+				out = append(out, chunk)
+			}
+			break
+		}
+		if len(out) == maxFragments-1 {
+			notice := []rune(" … (mensaje truncado)")
+			cut := maxRunes - len(notice)
+			if cut < 1 {
+				cut = 1
+			}
+			out = append(out, strings.TrimSpace(string(runes[:cut]))+string(notice))
+			break
+		}
+		cut := maxRunes
+		for i := maxRunes; i > maxRunes/2; i-- {
+			if runes[i] == '\n' {
+				cut = i
+				break
+			}
+			if runes[i] == ' ' && cut == maxRunes {
+				cut = i
+			}
+		}
+		if chunk := strings.TrimSpace(string(runes[:cut])); chunk != "" {
+			out = append(out, chunk)
+		}
+		runes = []rune(strings.TrimSpace(string(runes[cut:])))
+	}
+	return out
+}
+
+// rupaSendText envía texto en fragmentos seguros y cita únicamente el primero
+// (solo si el mensaje citado existe y tiene ID). Nunca envía vacíos.
+func rupaSendText(ctx *core.Context, text string) error {
+	frags := rupaSplitText(text, rupaMaxTextRunes, rupaMaxFragments)
+	if len(frags) == 0 {
+		return nil
+	}
+	canQuote := ctx.Message != nil && ctx.Message.Info.ID != ""
+	for i, frag := range frags {
+		var err error
+		if i == 0 && canQuote {
+			err = ctx.SendQuoted(&waE2E.Message{Conversation: proto.String(frag)}, ctx.Message)
+		} else {
+			err = ctx.SendText(frag)
+		}
+		if err != nil {
+			return err
+		}
+		if i < len(frags)-1 {
+			time.Sleep(rupaBubbleDelay)
+		}
+	}
+	return nil
+}
+
+// rupaDeliverVoice sintetiza y envía la nota de voz. Devuelve true solo si el
+// audio se envió; el semáforo se libera siempre con defer.
+func rupaDeliverVoice(ctx *core.Context, text string, start time.Time) (sent bool) {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	select {
+	case rupaTTSSem <- struct{}{}:
+	default:
+		slog.Warn("rupa: TTS ocupado, se omite la voz")
+		return false
+	}
+	defer func() { <-rupaTTSSem }()
+
+	ogg, err := rupaTTSOggFn(text)
+	if err != nil {
+		slog.Warn("rupa: TTS falló", "error", err)
+		return false
+	}
+	seconds, err := rupaTTSDuration(ogg)
+	if err != nil || seconds == 0 {
+		slog.Warn("rupa: duración del TTS no disponible", "error", err)
+		seconds = 1
+	}
+	if min := rupaVoiceMinDelay(); min > 0 {
+		if elapsed := time.Since(start); elapsed < min {
+			time.Sleep(min - elapsed)
+		}
+	}
+	if err := ctx.SendAudioWithWaveform(ogg, "audio/ogg; codecs=opus", true, seconds, rupaWaveform(ogg)); err != nil {
+		slog.Warn("rupa: envío de nota de voz falló", "error", err)
+		return false
+	}
+	return true
+}
+
+var rupaVoiceMinWait = 3 * time.Second
+
+func rupaVoiceMinDelay() time.Duration { return rupaVoiceMinWait }
+
 func rupaDeliver(ctx *core.Context, db *sql.DB, p *rupaPending, decision rupaDecision, runCtx context.Context, start time.Time) {
 	if decision.Action == "tool" || decision.Action == "ignore" {
 		return
@@ -320,52 +442,57 @@ func rupaDeliver(ctx *core.Context, db *sql.DB, p *rupaPending, decision rupaDec
 		return
 	}
 	if decision.Action == "react" && decision.React != "" {
-		_ = ctx.React(decision.React)
+		if err := ctx.React(decision.React); err == nil {
+			countInteraction()
+		}
 		return
 	}
 	decision.React = ""
+	delivered := false
 	if decision.Sticker != "" && rupaSendAllowed(db, p, runCtx) {
 		rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
-		rupaSendSticker(ctx, db, decision.Sticker)
+		delivered = rupaSendSticker(ctx, db, decision.Sticker) || delivered
 	}
+	voiceSent := false
 	if wantVoice && rupaSendAllowed(db, p, runCtx) {
-		voiceStart := time.Now()
 		rupaPresenceAudio(rupaClient, p.Chat)
-		select {
-		case rupaTTSSem <- struct{}{}:
-			if ogg, err := rupaTTSOgg(decision.Text); err == nil && rupaSendAllowed(db, p, runCtx) {
-				if time.Since(voiceStart) < 3*time.Second {
-					time.Sleep(3*time.Second - time.Since(voiceStart))
-				}
-				_ = ctx.SendAudioWithWaveform(ogg, "audio/ogg; codecs=opus", true, uint32(len(ogg)/12000)+1, rupaWaveform(ogg))
-				<-rupaTTSSem
-				countInteraction()
-				return
+		voiceSent = rupaDeliverVoice(ctx, decision.Text, time.Now())
+		delivered = voiceSent || delivered
+	}
+	if !voiceSent {
+		bubbles := decision.Bubbles
+		if len(bubbles) == 0 && strings.TrimSpace(decision.Text) != "" {
+			bubbles = []string{decision.Text}
+		}
+		if max := rupaGetConfig().Tuning.MaxBubbles; len(bubbles) > max {
+			bubbles = bubbles[:max]
+		}
+		hasText := false
+		for _, b := range bubbles {
+			if strings.TrimSpace(b) != "" {
+				hasText = true
+				break
 			}
-			<-rupaTTSSem
-		default:
 		}
-	}
-	bubbles := decision.Bubbles
-	if len(bubbles) == 0 && strings.TrimSpace(decision.Text) != "" {
-		bubbles = []string{decision.Text}
-	}
-	if max := rupaGetConfig().Tuning.MaxBubbles; len(bubbles) > max {
-		bubbles = bubbles[:max]
-	}
-	if len(bubbles) > 0 {
-		rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
-	}
-	for i, b := range bubbles {
-		if !rupaSendAllowed(db, p, runCtx) {
-			return
+		if hasText {
+			rupaHumanDelay(start, rupaHumanMin, rupaHumanMax)
 		}
-		if i > 0 {
+		for _, b := range bubbles {
+			if !rupaSendAllowed(db, p, runCtx) {
+				break
+			}
+			if strings.TrimSpace(b) == "" {
+				continue
+			}
+			if err := rupaSendText(ctx, b); err != nil {
+				slog.Warn("rupa: envío de texto falló", "error", err)
+				break
+			}
+			delivered = true
 			time.Sleep(rupaBubbleDelay)
 		}
-		_ = ctx.SendText(strings.TrimSpace(b))
 	}
-	if !rupaSendAllowed(db, p, runCtx) {
+	if !delivered || !rupaSendAllowed(db, p, runCtx) {
 		return
 	}
 	countInteraction()

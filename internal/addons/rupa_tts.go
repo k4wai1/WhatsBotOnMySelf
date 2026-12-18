@@ -36,6 +36,11 @@ var (
 	}
 	rupaTTSClient = &http.Client{Timeout: 90 * time.Second}
 	rupaTTSFetch  = rupalTTSRequest
+	// rupaTTSOggFn se puede sustituir en tests para no invocar ffmpeg.
+	rupaTTSOggFn = func(text string) ([]byte, error) { return rupaTTSOgg(text) }
+	// rupaTTSDuration se puede sustituir en tests; por defecto lee el OGG real.
+	rupaTTSDuration = rupaOggDuration
+	rupaTTSMaxBytes = 10 << 20
 )
 
 func rupalTTSRequest(text string) ([]byte, error) {
@@ -74,12 +79,15 @@ func rupalTTSRequest(text string) ([]byte, error) {
 }
 
 func rupaTTSOgg(text string) ([]byte, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, fmt.Errorf("TTS sin texto")
+	}
 	raw, err := rupaTTSFetch(text)
-	if err != nil || len(raw) == 0 {
-		if err == nil {
-			err = fmt.Errorf("TTS vacío")
-		}
+	if err != nil {
 		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("TTS vacío")
 	}
 	dir, err := os.MkdirTemp("", "rupa_tts_")
 	if err != nil {
@@ -91,10 +99,69 @@ func rupaTTSOgg(text string) ([]byte, error) {
 	if err := os.WriteFile(in, raw, 0o600); err != nil {
 		return nil, err
 	}
-	if err := ftConvert(context.Background(), "-i", in, "-c:a", "libopus", "-ac", "1", "-ar", "48000", "-b:a", "64k", "-application", "voip", out); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := ftConvert(ctx, "-i", in, "-c:a", "libopus", "-ac", "1", "-ar", "48000", "-b:a", "64k", "-application", "voip", out); err != nil {
 		return nil, err
 	}
-	return os.ReadFile(out)
+	ogg, err := os.ReadFile(out)
+	if err != nil {
+		return nil, err
+	}
+	if len(ogg) == 0 {
+		return nil, fmt.Errorf("TTS generó audio vacío")
+	}
+	if len(ogg) > rupaTTSMaxBytes {
+		return nil, fmt.Errorf("TTS excede el tamaño máximo (%d bytes)", len(ogg))
+	}
+	return ogg, nil
+}
+
+// rupaOggDuration lee la duración real de un OGG/Opus usando la granule
+// position de la última página. Devuelve segundos redondeados hacia arriba.
+func rupaOggDuration(ogg []byte) (uint32, error) {
+	if len(ogg) < 27 || string(ogg[0:4]) != "OggS" {
+		return 0, fmt.Errorf("ogg inválido")
+	}
+	rate := uint32(48000)
+	offset := 0
+	var granule uint64
+	pages := 0
+	for offset+27 <= len(ogg) {
+		if string(ogg[offset:offset+4]) != "OggS" {
+			break
+		}
+		segments := int(ogg[offset+26])
+		hdr := offset + 27
+		if hdr+segments > len(ogg) {
+			break
+		}
+		bodyLen := 0
+		for i := 0; i < segments; i++ {
+			bodyLen += int(ogg[hdr+i])
+		}
+		pageEnd := hdr + segments + bodyLen
+		if pageEnd > len(ogg) {
+			break
+		}
+		pageGranule := binary.LittleEndian.Uint64(ogg[offset+6 : offset+14])
+		if pageGranule != ^uint64(0) {
+			granule = pageGranule
+		}
+		offset = pageEnd
+		pages++
+	}
+	if pages == 0 || granule == 0 {
+		return 0, fmt.Errorf("ogg sin granule position")
+	}
+	seconds := (granule + uint64(rate) - 1) / uint64(rate)
+	if seconds == 0 {
+		seconds = 1
+	}
+	if seconds > 1<<32-1 {
+		seconds = 1<<32 - 1
+	}
+	return uint32(seconds), nil
 }
 
 func rupaWaveform(ogg []byte) []byte {
@@ -111,7 +178,9 @@ func rupaWaveform(ogg []byte) []byte {
 	if err := os.WriteFile(in, ogg, 0o600); err != nil {
 		return nil
 	}
-	if err := ftConvert(context.Background(), "-i", in, "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "8000", out); err != nil {
+	waveCtx, waveCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer waveCancel()
+	if err := ftConvert(waveCtx, "-i", in, "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "8000", out); err != nil {
 		return nil
 	}
 	pcm, err := os.ReadFile(out)

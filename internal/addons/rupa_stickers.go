@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -25,10 +26,71 @@ var rupaVision = func(dataURL, prompt string) (string, error) {
 }
 
 var (
-	rupaStickerMu   sync.Mutex
-	rupaStickerSeq  uint64
-	rupaStickerCand = map[string][]byte{}
+	rupaStickerMu    sync.Mutex
+	rupaStickerSeq   uint64
+	rupaStickerCand  = map[string][]byte{}
+	rupaStickerSeen  = map[string]rupaVisionCacheEntry{}
+	rupaStickerSeenT = 24 * time.Hour
+	rupaStickerMaxSz = 1 << 20
 )
+
+type rupaVisionCacheEntry struct {
+	desc string
+	at   time.Time
+}
+
+// rupaVisionOnce evita pagar dos veces la visión del mismo sticker (mismo
+// SHA-256) dentro de la ventana de retención. Devuelve la descripción cacheada
+// si ya existía (cached=true) y no llama al LLM.
+func rupaVisionOnce(data []byte, prompt string) (desc string, cached bool) {
+	if len(data) == 0 {
+		return "", false
+	}
+	hash := rupaStickerHash(data)
+	now := time.Now()
+	rupaStickerMu.Lock()
+	for h, e := range rupaStickerSeen {
+		if now.Sub(e.at) > rupaStickerSeenT {
+			delete(rupaStickerSeen, h)
+		}
+	}
+	if e, ok := rupaStickerSeen[hash]; ok && e.desc != "" {
+		rupaStickerMu.Unlock()
+		return e.desc, true
+	}
+	rupaStickerMu.Unlock()
+
+	d, err := rupaVision("data:image/webp;base64,"+base64.StdEncoding.EncodeToString(data), prompt)
+	if err != nil || strings.TrimSpace(d) == "" {
+		return "", false
+	}
+	d = strings.TrimSpace(d)
+	rupaStickerMu.Lock()
+	rupaStickerSeen[hash] = rupaVisionCacheEntry{desc: d, at: now}
+	rupaStickerMu.Unlock()
+	return d, false
+}
+
+// rupaValidSticker comprueba cabecera RIFF/WEBP, MIME real y animación (ANMF).
+func rupaValidSticker(data []byte) (animated bool, err error) {
+	if len(data) < 16 {
+		return false, fmt.Errorf("sticker demasiado corto")
+	}
+	if len(data) > rupaStickerMaxSz {
+		return false, fmt.Errorf("sticker excede %d bytes", rupaStickerMaxSz)
+	}
+	if string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return false, fmt.Errorf("cabecera WebP inválida")
+	}
+	chunks, perr := parseWebPChunks(data)
+	if perr != nil {
+		return false, perr
+	}
+	if !webpHasChunk(chunks, "VP8 ") && !webpHasChunk(chunks, "VP8L") {
+		return false, fmt.Errorf("WebP sin imagen")
+	}
+	return webpHasChunk(chunks, "ANMF"), nil
+}
 
 func rupaStickerCatalog(db *sql.DB) []string {
 	rows, err := db.Query(`SELECT description FROM rupa_stickers ORDER BY uses DESC, id DESC LIMIT ?`, rupaGetConfig().Tuning.MaxStickers)
@@ -80,21 +142,29 @@ func rupaSendSticker(ctx *core.Context, db *sql.DB, desc string) bool {
 		query = `SELECT id,file,description FROM rupa_stickers WHERE description LIKE ? ORDER BY uses DESC, id DESC LIMIT 1`
 		args = append(args, "%"+desc+"%")
 	}
-	err := db.QueryRow(query, args...).Scan(&id, &file, &idstr)
-	if err != nil {
-		return false
+	// Si la entrada elegida está corrupta o ausente, se prueba la siguiente.
+	for tries := 0; tries < 5; tries++ {
+		err := db.QueryRow(query, args...).Scan(&id, &file, &idstr)
+		if err != nil {
+			return false
+		}
+		data, err := os.ReadFile(file)
+		animated, verr := rupaValidSticker(data)
+		if err != nil || verr != nil {
+			slog.Warn("rupa: sticker inválido, se omite", "file", file, "error", err, "validación", verr)
+			if _, derr := db.Exec(`DELETE FROM rupa_stickers WHERE id=?`, id); derr != nil {
+				return false
+			}
+			continue
+		}
+		if err := ctx.SendSticker(data, animated); err != nil {
+			return false
+		}
+		now := time.Now().UnixMilli()
+		_, _ = db.Exec(`UPDATE rupa_stickers SET uses=uses+1,last_used=? WHERE id=?`, now, id)
+		return true
 	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return false
-	}
-	animated := strings.Contains(string(data[:minInt(len(data), 64)]), "ANMF")
-	if err := ctx.SendSticker(data, animated); err != nil {
-		return false
-	}
-	now := time.Now().UnixMilli()
-	_, _ = db.Exec(`UPDATE rupa_stickers SET uses=uses+1,last_used=? WHERE id=?`, now, id)
-	return true
+	return false
 }
 
 func rupaStickerHash(data []byte) string {
@@ -104,7 +174,8 @@ func rupaStickerHash(data []byte) string {
 
 // rupaSaveSticker guarda un sticker con dedup por SHA-256 y tope estricto de 60.
 func rupaSaveSticker(db *sql.DB, data []byte, description string) bool {
-	if len(data) == 0 {
+	if _, err := rupaValidSticker(data); err != nil {
+		slog.Warn("rupa: sticker rechazado", "motivo", err)
 		return false
 	}
 	hash := rupaStickerHash(data)
@@ -185,16 +256,21 @@ func rupaMaybeSteal(ctx *core.Context, db *sql.DB, msg *events.Message) {
 	data := rupaTakeStickerCandidate(msg.Info.Chat.String())
 	var err error
 	if len(data) == 0 {
-		data, err = ctx.Client.Download(context.Background(), msg.Message.GetStickerMessage())
+		dlCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		data, err = ctx.Client.Download(dlCtx, msg.Message.GetStickerMessage())
+		cancel()
 	}
 	if err != nil || len(data) == 0 {
+		return
+	}
+	if _, err := rupaValidSticker(data); err != nil {
+		slog.Warn("rupa: sticker entrante rechazado", "motivo", err)
 		return
 	}
 	desc := "sticker"
 	if rupaVision != nil && llmAvailable() {
 		frame := rupaFirstFrame(data)
-		url := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(frame)
-		if d, err := rupaVision(url, rupaGetConfig().VisionStickerPrompt); err == nil && d != "" {
+		if d, _ := rupaVisionOnce(frame, rupaGetConfig().VisionStickerPrompt); d != "" {
 			desc = d
 		}
 	}

@@ -59,7 +59,8 @@ var (
 
 // unreadTransCache evita que unread y Rupa descarguen/transcriban el mismo
 // audio dos veces: la primera goroutine que lo pide lo hace y las demás
-// esperan su resultado durante un tiempo acotado.
+// esperan su resultado durante un tiempo acotado. Los errores transitorios
+// no se cachean: la siguiente petición reintenta.
 type unreadTransEntry struct {
 	done chan struct{}
 	text string
@@ -67,11 +68,38 @@ type unreadTransEntry struct {
 	at   time.Time
 }
 
+const (
+	unreadTransMaxEntries = 128
+	unreadTransMaxAudio   = 16 << 20
+)
+
 var (
 	unreadTransMu    sync.Mutex
 	unreadTransCache = map[string]*unreadTransEntry{}
 	unreadTransTTL   = 5 * time.Minute
 )
+
+// unreadTransientErr indica fallos de red/API que no deben quedar cacheados.
+func unreadTransientErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"timeout", "deadline", "connection", "network", "eof", "unexpected", "http 429", "http 5"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
 
 func unreadTransKey(msg *events.Message, audio *waE2E.AudioMessage) string {
 	if msg == nil || audio == nil || msg.Info.ID == "" {
@@ -87,6 +115,49 @@ func unreadTranscribeShared(client *whatsmeow.Client, msg *events.Message, audio
 	})
 }
 
+// unreadTransSweepLocked expira entradas viejas y respeta la cota máxima.
+func unreadTransSweepLocked(now time.Time) {
+	for k, e := range unreadTransCache {
+		if now.Sub(e.at) > unreadTransTTL {
+			delete(unreadTransCache, k)
+		}
+	}
+	if len(unreadTransCache) <= unreadTransMaxEntries {
+		return
+	}
+	var oldestKey string
+	var oldest time.Time
+	for k, e := range unreadTransCache {
+		if e.done != nil {
+			select {
+			case <-e.done:
+			default:
+				continue
+			}
+		}
+		if oldestKey == "" || e.at.Before(oldest) {
+			oldestKey, oldest = k, e.at
+		}
+	}
+	for len(unreadTransCache) > unreadTransMaxEntries && oldestKey != "" {
+		delete(unreadTransCache, oldestKey)
+		oldestKey = ""
+		oldest = time.Time{}
+		for k, e := range unreadTransCache {
+			if e.done != nil {
+				select {
+				case <-e.done:
+				default:
+					continue
+				}
+			}
+			if oldestKey == "" || e.at.Before(oldest) {
+				oldestKey, oldest = k, e.at
+			}
+		}
+	}
+}
+
 // unreadTranscribeSharedFn ejecuta fn una sola vez por mensaje de audio y
 // comparte el resultado con cualquier otro consumidor (unread o Rupa).
 func unreadTranscribeSharedFn(msg *events.Message, audio *waE2E.AudioMessage, fn func() (string, error)) (string, error) {
@@ -96,11 +167,7 @@ func unreadTranscribeSharedFn(msg *events.Message, audio *waE2E.AudioMessage, fn
 	}
 	now := unreadNow()
 	unreadTransMu.Lock()
-	for k, e := range unreadTransCache {
-		if now.Sub(e.at) > unreadTransTTL {
-			delete(unreadTransCache, k)
-		}
-	}
+	unreadTransSweepLocked(now)
 	if e, ok := unreadTransCache[key]; ok {
 		unreadTransMu.Unlock()
 		select {
@@ -116,6 +183,13 @@ func unreadTranscribeSharedFn(msg *events.Message, audio *waE2E.AudioMessage, fn
 
 	e.text, e.err = fn()
 	close(e.done)
+	if e.err != nil && unreadTransientErr(e.err) {
+		unreadTransMu.Lock()
+		if unreadTransCache[key] == e {
+			delete(unreadTransCache, key)
+		}
+		unreadTransMu.Unlock()
+	}
 	return e.text, e.err
 }
 
@@ -377,9 +451,17 @@ func unreadTranscribeAudio(client *whatsmeow.Client, audio *waE2E.AudioMessage) 
 	if client == nil {
 		return "", errors.New("cliente no disponible")
 	}
-	data, err := client.Download(context.Background(), audio)
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	data, err := client.Download(dlCtx, audio)
+	dlCancel()
 	if err != nil {
 		return "", err
+	}
+	if len(data) == 0 {
+		return "", errors.New("audio vacío")
+	}
+	if len(data) > unreadTransMaxAudio {
+		return "", fmt.Errorf("audio excede %d bytes", unreadTransMaxAudio)
 	}
 
 	var buf bytes.Buffer

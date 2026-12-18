@@ -97,27 +97,33 @@ func rupaMigrate(db *sql.DB) error {
 			return err
 		}
 	}
-	for _, col := range []struct{ name, def string }{
-		{"hash", "TEXT"}, {"last_used", "INTEGER"},
+	for _, tbl := range []struct {
+		name string
+		cols []struct{ name, def string }
+	}{
+		{"rupa_stickers", []struct{ name, def string }{{"hash", "TEXT"}, {"last_used", "INTEGER"}}},
+		{"rupa_states", []struct{ name, def string }{{"dedupe", "TEXT"}}},
 	} {
-		rows, err := db.Query(`PRAGMA table_info(rupa_stickers)`)
-		if err != nil {
-			return err
-		}
-		found := false
-		for rows.Next() {
-			var cid int
-			var name, ctype string
-			var notnull, pk int
-			var dflt any
-			if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == col.name {
-				found = true
-			}
-		}
-		_ = rows.Close()
-		if !found {
-			if _, err := db.Exec(`ALTER TABLE rupa_stickers ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+		for _, col := range tbl.cols {
+			rows, err := db.Query(`PRAGMA table_info(` + tbl.name + `)`)
+			if err != nil {
 				return err
+			}
+			found := false
+			for rows.Next() {
+				var cid int
+				var name, ctype string
+				var notnull, pk int
+				var dflt any
+				if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == col.name {
+					found = true
+				}
+			}
+			_ = rows.Close()
+			if !found {
+				if _, err := db.Exec(`ALTER TABLE ` + tbl.name + ` ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -2,7 +2,9 @@ package addons
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -130,9 +132,11 @@ func rupaRunJob(job *rupaJob) {
 		if job.Ctx == nil || job.Pending == nil {
 			return
 		}
-		release := rupaHeavyAcquire()
-		rupaRespond(job.Ctx, job.Pending)
-		release()
+		func() {
+			release := rupaHeavyAcquire()
+			defer release()
+			rupaRespond(job.Ctx, job.Pending)
+		}()
 		return
 	}
 	if job.Ctx == nil || job.Ctx.Message == nil {
@@ -917,20 +921,49 @@ func rupaMessageMentionsBot(plain *waE2E.Message, text string) bool {
 }
 
 func rupaObserveStatus(db *sql.DB, msg *events.Message) {
+	if db == nil || msg == nil || msg.Message == nil {
+		return
+	}
+	if msg.Info.IsFromMe || msg.IsViewOnce || msg.IsViewOnceV2 || msg.IsViewOnceV2Extension || msg.IsEdit {
+		return
+	}
 	plain := rupaUnwrapMessage(msg.Message)
 	if plain == nil {
 		return
 	}
+	if plain.GetProtocolMessage() != nil {
+		return
+	}
+	summary := strings.TrimSpace(core.ExtractText(plain))
+	hasMedia := plain.GetImageMessage() != nil || plain.GetStickerMessage() != nil ||
+		plain.GetAudioMessage() != nil || plain.GetVideoMessage() != nil
+	if !hasMedia && summary == "" {
+		return
+	}
+
+	// Dedupe por stanzaID/mediaHash antes de descargar o llamar a la visión.
+	key := strings.TrimSpace(msg.Info.ID)
+	if h := rupaStatusMediaHash(plain); h != "" {
+		key += "|" + h
+	}
+	if key != "" {
+		var seen int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM rupa_states WHERE dedupe=? AND created > ?`,
+			key, time.Now().Add(-rupaStateTTL).UnixMilli()).Scan(&seen)
+		if seen > 0 {
+			return
+		}
+	}
+
 	cctx := &core.Context{Client: rupaClient, Message: msg, Store: rupaCurrentStore()}
 	dl := func(m *waE2E.Message) []byte { b, _ := rupaDownloadSubFn(cctx, m); return b }
-	summary := strings.TrimSpace(core.ExtractText(plain))
 	switch {
 	case plain.GetImageMessage() != nil:
 		summary = "[IMAGEN]: " + rupaVisionDescribe(dl(plain), rupaGetConfig().VisionImagePrompt)
 	case plain.GetStickerMessage() != nil:
 		summary = "[STICKER]: " + rupaVisionDescribe(dl(plain), rupaGetConfig().VisionStickerPrompt)
 	case plain.GetAudioMessage() != nil:
-		summary = "[AUDIO]: " + rupaTranscribe(dl(plain), plain.GetAudioMessage().GetSeconds())
+		summary = "[AUDIO]: " + rupaTranscribeMsg(msg, plain.GetAudioMessage(), dl(plain), plain.GetAudioMessage().GetSeconds())
 	case plain.GetVideoMessage() != nil:
 		summary = rupaDescribeVideo(cctx, plain, func(m *waE2E.Message) ([]byte, error) { return rupaDownloadSubFn(cctx, m) })
 	}
@@ -944,8 +977,9 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	if decision, err := rupaLLM(llmCtx, fmt.Sprintf(rupaGetConfig().StatusLikePrompt, author, summary)); err == nil {
 		liked = strings.Contains(strings.ToLower(decision), "\"like\":true")
 	}
-	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires) VALUES(?,?,?,?,?)`,
-		author, summary, rupaBoolInt(liked), time.Now().UnixMilli(), time.Now().Add(rupaStateTTL).UnixMilli())
+	_, _ = db.Exec(`INSERT INTO rupa_states(author,summary,liked,created,expires,dedupe) VALUES(?,?,?,?,?,?)`,
+		author, summary, rupaBoolInt(liked), time.Now().UnixMilli(), time.Now().Add(rupaStateTTL).UnixMilli(), key)
+	rupaTrimStates(db)
 	if !liked || rupaClient == nil {
 		return
 	}
@@ -953,6 +987,40 @@ func rupaObserveStatus(db *sql.DB, msg *events.Message) {
 	defer cancel()
 	reaction := rupaClient.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "❤️")
 	_, _ = rupaClient.SendMessage(sendCtx, msg.Info.Chat, reaction)
+}
+
+// rupaStatusMediaHash identifica el medio de un estado sin descargarlo.
+func rupaStatusMediaHash(m *waE2E.Message) string {
+	var raw []byte
+	switch {
+	case m.GetImageMessage() != nil:
+		raw = m.GetImageMessage().GetFileSHA256()
+	case m.GetStickerMessage() != nil:
+		raw = m.GetStickerMessage().GetFileSHA256()
+	case m.GetAudioMessage() != nil:
+		raw = m.GetAudioMessage().GetFileSHA256()
+	case m.GetVideoMessage() != nil:
+		raw = m.GetVideoMessage().GetFileSHA256()
+	}
+	if len(raw) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+// rupaTrimStates expira y acota los estados guardados.
+func rupaTrimStates(db *sql.DB) {
+	const maxStates = 200
+	now := time.Now().UnixMilli()
+	if _, err := db.Exec(`DELETE FROM rupa_states WHERE expires IS NOT NULL AND expires < ?`, now); err != nil {
+		slogRupa("limpiar estados expirados", err)
+		return
+	}
+	if _, err := db.Exec(`DELETE FROM rupa_states WHERE id NOT IN (
+		SELECT id FROM rupa_states ORDER BY created DESC LIMIT ?)`, maxStates); err != nil {
+		slogRupa("acotar estados", err)
+	}
 }
 
 var (

@@ -2,7 +2,6 @@ package addons
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
@@ -276,12 +275,10 @@ func rupaVisionDescribe(data []byte, prompt string) string {
 	if len(data) == 0 || rupaVision == nil || !llmAvailable() {
 		return "[no se pudo cargar]"
 	}
-	url := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(data)
-	desc, err := rupaVision(url, prompt)
-	if err != nil || strings.TrimSpace(desc) == "" {
-		return "[no se pudo cargar]"
+	if desc, _ := rupaVisionOnce(data, prompt); desc != "" {
+		return desc
 	}
-	return strings.TrimSpace(desc)
+	return "[no se pudo cargar]"
 }
 
 func rupaTranscribe(data []byte, seconds uint32) string {
@@ -471,15 +468,26 @@ func rupaDownloadSub(ctx *core.Context, m *waE2E.Message) ([]byte, error) {
 	}
 	c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	var data []byte
+	var err error
 	switch t := target.(type) {
 	case *waE2E.ImageMessage:
-		return ctx.Client.Download(c, t)
+		data, err = ctx.Client.Download(c, t)
 	case *waE2E.StickerMessage:
-		return ctx.Client.Download(c, t)
+		data, err = ctx.Client.Download(c, t)
 	case *waE2E.AudioMessage:
-		return ctx.Client.Download(c, t)
+		data, err = ctx.Client.Download(c, t)
 	case *waE2E.VideoMessage:
-		return ctx.Client.Download(c, t)
+		data, err = ctx.Client.Download(c, t)
 	}
-	return nil, nil
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > rupaMaxMediaBytes {
+		return nil, fmt.Errorf("medio excede %d bytes", rupaMaxMediaBytes)
+	}
+	return data, nil
 }
+
+// rupaMaxMediaBytes acota lo que Rupa descarga para visión/transcripción.
+const rupaMaxMediaBytes = 32 << 20

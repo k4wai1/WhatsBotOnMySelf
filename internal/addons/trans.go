@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -35,8 +36,19 @@ type Trans struct{}
 // Commands cumple core.Addon.
 func (Trans) Commands() []string { return []string{"tr", "tri"} }
 
+const (
+	transMaxAudioBytes = 16 << 20
+	transHTTPTimeout   = 60 * time.Second
+)
+
 // transTranscribir sube el audio a Groq y devuelve la transcripción.
 func transTranscribir(data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("audio vacío")
+	}
+	if len(data) > transMaxAudioBytes {
+		return "", fmt.Errorf("audio excede %d bytes", transMaxAudioBytes)
+	}
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	file, err := writer.CreateFormFile("file", "audio.ogg")
@@ -56,7 +68,9 @@ func transTranscribir(data []byte) (string, error) {
 		return "", err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, transGroqURL, &body)
+	ctx, cancel := context.WithTimeout(context.Background(), transHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, transGroqURL, &body)
 	if err != nil {
 		return "", err
 	}
@@ -73,16 +87,17 @@ func transTranscribir(data []byte) (string, error) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return "", fmt.Errorf("Error en Groq: %s", http.StatusText(res.StatusCode))
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return "", fmt.Errorf("Error en Groq: %s: %s", http.StatusText(res.StatusCode), strings.TrimSpace(string(body)))
 	}
 
 	var parsed struct {
 		Text string `json:"text"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&parsed); err != nil {
 		return "", err
 	}
-	if parsed.Text == "" {
+	if strings.TrimSpace(parsed.Text) == "" {
 		return "", fmt.Errorf("Groq no devolvió texto.")
 	}
 	return parsed.Text, nil
